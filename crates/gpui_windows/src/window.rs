@@ -544,7 +544,10 @@ impl WindowsWindow {
         );
 
         let (mut dwexstyle, dwstyle) = if params.kind == WindowKind::PopUp {
-            (WS_EX_TOOLWINDOW | WS_EX_TOPMOST, WINDOW_STYLE(0x0))
+            // [PiCell] `WS_POPUP`, not style 0: a style-0 top-level window is `WS_OVERLAPPED`, which
+            // Windows promotes to a captioned frame, so DWM rounds it and draws a border around
+            // what should be a borderless (often transparent) popup.
+            (WS_EX_TOOLWINDOW | WS_EX_TOPMOST, WS_POPUP)
         } else {
             let mut dwstyle = WS_SYSMENU;
 
