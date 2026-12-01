@@ -1331,6 +1331,9 @@ pub struct Window {
     #[cfg(feature = "profiler")]
     pub(crate) window_profiler: profiler::WindowProfiler,
     last_input_modality: InputModality,
+    /// picell: focus is being moved by explicit keyboard navigation (Tab traversal and the
+    /// like). See [`Window::is_keyboard_navigating`].
+    keyboard_navigation: bool,
     touch_gestures: TouchGestureRecognizer,
     touch_prediction_enabled: bool,
     long_press_timer: Option<Task<()>>,
@@ -2470,6 +2473,7 @@ impl Window {
             #[cfg(feature = "profiler")]
             window_profiler: profiler::WindowProfiler::new(handle.window_id())?,
             last_input_modality: InputModality::Mouse,
+            keyboard_navigation: false,
             touch_gestures: TouchGestureRecognizer::new(
                 cx.platform
                     .gestures()
@@ -3841,6 +3845,25 @@ impl Window {
     /// Returns whether the last input event came from a touch screen.
     pub fn last_input_was_touch(&self) -> bool {
         self.last_input_modality == InputModality::Touch
+    }
+
+    /// picell: Whether focus is being moved by explicit keyboard navigation — Tab traversal
+    /// and the like, marked with [`Window::set_keyboard_navigating`]. A pointer or touch
+    /// press clears it.
+    ///
+    /// Unlike [`Window::last_input_was_keyboard`], typing and shortcuts leave it alone, so
+    /// a focus ring drawn on it appears when the user navigates, not on every key press.
+    pub fn is_keyboard_navigating(&self) -> bool {
+        self.keyboard_navigation
+    }
+
+    /// picell: Mark that the user is moving focus from the keyboard (see
+    /// [`Window::is_keyboard_navigating`]). Call it from the handler that moves focus.
+    pub fn set_keyboard_navigating(&mut self) {
+        if !self.keyboard_navigation {
+            self.keyboard_navigation = true;
+            self.refresh();
+        }
     }
 
     /// The current state of the keyboard's capslock
@@ -6292,6 +6315,14 @@ impl Window {
             _ => self.last_input_modality,
         };
         if self.last_input_modality != old_modality {
+            self.refresh();
+        }
+        // picell: a pointer or touch press ends keyboard navigation — the focus ring it
+        // showed goes away (see `is_keyboard_navigating`).
+        if self.keyboard_navigation
+            && matches!(event, PlatformInput::MouseDown(_) | PlatformInput::Touch(_))
+        {
+            self.keyboard_navigation = false;
             self.refresh();
         }
 
