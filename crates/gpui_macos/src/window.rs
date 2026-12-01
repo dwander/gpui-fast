@@ -1090,6 +1090,11 @@ impl MacWindow {
                 if titlebar.appears_transparent {
                     style_mask |= NSWindowStyleMask::FullSizeContentView;
                 }
+            } else if matches!(kind, WindowKind::PopUp) {
+                // [PiCell] A popup without a titlebar is borderless: `Titled` makes WindowServer
+                // draw a frame and rounded corners around what should be a bare (often
+                // transparent) popup -- the macOS twin of the Windows `WS_POPUP` fix.
+                style_mask = NSWindowStyleMask::Borderless;
             } else {
                 style_mask = NSWindowStyleMask::Titled | NSWindowStyleMask::FullSizeContentView;
             }
