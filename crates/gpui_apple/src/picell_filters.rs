@@ -1,19 +1,23 @@
 //! [PiCell] Blur filters (CSS `backdrop-filter` / `filter`, `Styled::appear_scale`) drawn from
-//! either batch loop: upstream's in `MetalRenderer::draw_primitives_to_texture`, or gpui-fast's
-//! rounded clip loop (`fast::rounded_clip`), which draws every frame holding a rounded
-//! `overflow_hidden` container — on macOS nearly every frame that holds a filter at all, since
-//! menus, dialogs and the main window's cards are such containers.
+//! gpui-fast's frame loop (`MetalRenderer::encode_fast_batches`, `fast/frame.rs`). A frame holding
+//! a filter always goes through that loop (`fast_frame`), rounded clip groups or not, so this is
+//! the only place the filter passes run; upstream's loop (`draw_primitives_to_texture`) skips
+//! them.
 //!
 //! The blur passes stay in `metal_renderer.rs`, beside the pipelines they draw with. This is the
-//! state both loops share: the offscreen scene a frame with a filter is drawn into, so a filter
-//! can sample what is already painted under it; one isolation target per content-filter nesting
-//! level; and the stack of what each open group draws over. Mirrors
-//! `gpui_windows/src/picell_filters.rs`.
+//! frame's state: the offscreen scene a frame with a filter is drawn into, so a filter can sample
+//! what is already painted under it; one isolation target per content-filter nesting level; and
+//! the stack of what each open group draws over. Mirrors `gpui_windows/src/picell_filters.rs`.
 //!
 //! The passes need a command buffer free of open encoders, so each call takes the loop's open
-//! encoder, ends it, and hands back a new one on the current target. A new encoder starts with
-//! gpui-fast's rounded clip slots emptied (`new_command_encoder_for_texture`); the rounded clip
-//! loop binds its clip stack again before every batch.
+//! encoder, ends it, and hands back a new one on the current target; the loop binds its state on
+//! it again (`rebind_after_filter`).
+//!
+//! Depth: every scene pipeline declares a depth attachment (`build_pipeline_state`), so the scene
+//! encoders opened here carry one. A filter frame draws as upstream draws a rounded clip group's
+//! content — at one fixed depth ([`FILTER_FRAME_DEPTH`]), with no opaque pre-pass and no depth
+//! writes — so every primitive passes the depth test whatever pass it lands in, and the quad pass
+//! draws opaque rectangles too (`depth_scale` 0).
 
 use std::mem;
 
@@ -24,10 +28,14 @@ use objc2_metal::{
     MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLRenderCommandEncoder, MTLTexture,
 };
 
-use crate::metal_renderer::{MetalRenderer, max_blur_radius, new_command_encoder_for_texture};
+use crate::metal_renderer::{MetalRenderer, max_blur_radius, picell_encoder};
 
 type Texture = ProtocolObject<dyn MTLTexture>;
 type Encoder = Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>;
+
+/// The depth a frame drawn through the filter targets draws everything at: above the depth
+/// buffer's clear value (0, compared with `Greater`), never written.
+pub(crate) const FILTER_FRAME_DEPTH: f64 = 1.0;
 
 const TRANSPARENT: MTLClearColor = MTLClearColor {
     red: 0.,
@@ -39,7 +47,7 @@ const TRANSPARENT: MTLClearColor = MTLClearColor {
 /// Whether `scene` holds a filter anywhere, its rounded clip groups included: gpui-fast moves a
 /// rounded clip's content into a scene of its own (`fast::rounded_clip_scene::compile`), so the
 /// top-level lists miss the filters drawn inside one.
-fn scene_has_filters(scene: &Scene) -> bool {
+pub(crate) fn scene_has_filters(scene: &Scene) -> bool {
     !scene.backdrop_filters.is_empty()
         || !scene.filter_boundaries.is_empty()
         || scene
@@ -51,14 +59,10 @@ fn scene_has_filters(scene: &Scene) -> bool {
             .any(scene_has_filters)
 }
 
-/// Where a frame's batches draw right now: the current filter target, or `texture` (the
-/// drawable) for a frame without filters.
-pub(crate) fn target<'a>(filters: &'a Option<FilterTargets>, texture: &'a Texture) -> &'a Texture {
-    filters.as_ref().map_or(texture, |filters| &filters.current)
-}
-
 /// The render targets a frame with filters is drawn through.
 pub(crate) struct FilterTargets {
+    command_buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    depth: Retained<Texture>,
     scene_color: Retained<Texture>,
     ping: Retained<Texture>,
     pong: Retained<Texture>,
@@ -71,21 +75,51 @@ pub(crate) struct FilterTargets {
 }
 
 impl FilterTargets {
-    /// The targets for `scene`, when it holds a filter and the renderer has its offscreen
-    /// targets; `None` otherwise, and the frame draws straight to the drawable without blurs.
-    pub(crate) fn begin(renderer: &MetalRenderer, scene: &Scene) -> Option<Self> {
+    /// The targets for `scene` drawn for `texture` (the drawable) into `command_buffer`, when it
+    /// holds a filter; `None` otherwise, and the frame draws straight to the drawable.
+    pub(crate) fn begin(
+        renderer: &mut MetalRenderer,
+        scene: &Scene,
+        texture: &Texture,
+        command_buffer: &Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    ) -> Result<Option<Self>> {
         if !scene_has_filters(scene) {
-            return None;
+            return Ok(None);
         }
-        let scene_color = renderer.scene_color_texture.clone()?;
-        Some(Self {
+        renderer.blur_textures_matching(texture)?;
+        let depth = renderer.depth_texture_matching(texture)?;
+        let (Some(scene_color), Some(ping), Some(pong)) = (
+            renderer.scene_color_texture.clone(),
+            renderer.blur_ping_texture.clone(),
+            renderer.blur_pong_texture.clone(),
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            command_buffer: command_buffer.clone(),
+            depth,
             current: scene_color.clone(),
             scene_color,
-            ping: renderer.blur_ping_texture.clone()?,
-            pong: renderer.blur_pong_texture.clone()?,
+            ping,
+            pong,
             groups: renderer.group_textures.clone(),
             stack: Vec::new(),
-        })
+        }))
+    }
+
+    /// The frame's first encoder: on the offscreen scene, cleared to `clear`.
+    pub(crate) fn first_encoder(
+        &self,
+        viewport_size: Size<DevicePixels>,
+        clear: MTLClearColor,
+    ) -> Result<Encoder> {
+        picell_encoder(
+            &self.command_buffer,
+            &self.current,
+            Some(&self.depth),
+            viewport_size,
+            Some(clear),
+        )
     }
 
     /// Blurs what is drawn under each of `filters` and composites it back, clipped to its
@@ -93,7 +127,6 @@ impl FilterTargets {
     pub(crate) fn backdrop_filters(
         &self,
         renderer: &MetalRenderer,
-        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
         encoder: Encoder,
         filters: &[BackdropFilter],
         viewport_size: Size<DevicePixels>,
@@ -101,7 +134,7 @@ impl FilterTargets {
         encoder.endEncoding();
         for filter in filters {
             renderer.metal_blur_and_composite(
-                command_buffer,
+                &self.command_buffer,
                 &self.current,
                 &self.current,
                 &self.ping,
@@ -117,7 +150,7 @@ impl FilterTargets {
                 true,
             )?;
         }
-        new_command_encoder_for_texture(command_buffer, &self.current, viewport_size, None)
+        self.encoder_on_current(viewport_size, None)
     }
 
     /// Opens or closes a content-filter group. Each isolated nesting level draws into its own
@@ -126,7 +159,6 @@ impl FilterTargets {
     pub(crate) fn boundary(
         &mut self,
         renderer: &MetalRenderer,
-        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
         encoder: Encoder,
         boundary: &FilterBoundary,
         viewport_size: Size<DevicePixels>,
@@ -141,12 +173,7 @@ impl FilterTargets {
             encoder.endEncoding();
             let parent = mem::replace(&mut self.current, group);
             self.stack.push((boundary.clone(), parent, true));
-            return new_command_encoder_for_texture(
-                command_buffer,
-                &self.current,
-                viewport_size,
-                Some(TRANSPARENT),
-            );
+            return self.encoder_on_current(viewport_size, Some(TRANSPARENT));
         }
         // Composites with the opening boundary's geometry, as upstream's loop always has.
         let Some((boundary, parent, true)) = self.stack.pop() else {
@@ -155,7 +182,7 @@ impl FilterTargets {
         encoder.endEncoding();
         let group = mem::replace(&mut self.current, parent);
         renderer.metal_blur_and_composite(
-            command_buffer,
+            &self.command_buffer,
             &group,
             &self.current,
             &self.ping,
@@ -170,7 +197,21 @@ impl FilterTargets {
             boundary.scale_anchor,
             false,
         )?;
-        new_command_encoder_for_texture(command_buffer, &self.current, viewport_size, None)
+        self.encoder_on_current(viewport_size, None)
+    }
+
+    fn encoder_on_current(
+        &self,
+        viewport_size: Size<DevicePixels>,
+        clear: Option<MTLClearColor>,
+    ) -> Result<Encoder> {
+        picell_encoder(
+            &self.command_buffer,
+            &self.current,
+            Some(&self.depth),
+            viewport_size,
+            clear,
+        )
     }
 
     /// Presents the offscreen scene by copying it into `texture` (the drawable). The loop's
@@ -178,10 +219,9 @@ impl FilterTargets {
     pub(crate) fn finish(
         &self,
         renderer: &MetalRenderer,
-        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
         texture: &Texture,
         viewport_size: Size<DevicePixels>,
     ) -> Result<()> {
-        renderer.copy_scene_texture(command_buffer, texture, &self.scene_color, viewport_size)
+        renderer.copy_scene_texture(&self.command_buffer, texture, &self.scene_color, viewport_size)
     }
 }

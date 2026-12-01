@@ -30,7 +30,19 @@ pub const UNCLIPPED_POLYCHROME_ENTRY: &str = "polychrome_sprite_unclipped_fragme
 const POLYCHROME_ENTRY: &str = "polychrome_sprite_fragment";
 
 pub fn source(original: &str, alpha: &str) -> String {
-    let mut source = original.replace("#include \"alpha_correction.hlsl\"", alpha);
+    // Windows checkouts may use CRLF; the patterns below are written with LF.
+    let original = original.replace("\r\n", "\n");
+    let alpha = alpha.replace("\r\n", "\n");
+    let mut source = original.replace("#include \"alpha_correction.hlsl\"", &alpha);
+    // Scenes drawn without the opaque pre-pass (rounded clip content, layer
+    // tiles) set `global_pad.x`: their quad pass draws opaque rectangles too.
+    let cull = "    if (is_opaque_rectangle(quad)) {\n        QuadFragmentInput culled";
+    assert!(source.contains(cull), "upstream quad_vertex opaque cull");
+    source = source.replacen(
+        cull,
+        "    if (global_pad.x == 0u && is_opaque_rectangle(quad)) {\n        QuadFragmentInput culled",
+        1,
+    );
     // Copied before the loop below wraps its returns.
     let unclipped_polychrome = {
         let (start, _, body_end) = function_span(&source, POLYCHROME_ENTRY);
@@ -43,7 +55,7 @@ pub fn source(original: &str, alpha: &str) -> String {
         "underline_fragment",
         "monochrome_sprite_fragment",
         POLYCHROME_ENTRY,
-        "path_sprite_fragment",
+        "path_tile_fragment",
         "subpixel_sprite_fragment",
     ] {
         let (_, body_start, body_end) = function_span(&source, name);
@@ -63,7 +75,7 @@ pub fn source(original: &str, alpha: &str) -> String {
                 result.push_str(&format!(
                     "return fast_clip_color({}, input.position.xy, {});",
                     &rest[start + 7..end],
-                    name == "path_sprite_fragment"
+                    name == "path_tile_fragment"
                 ));
                 rest = &rest[end + 1..];
             }

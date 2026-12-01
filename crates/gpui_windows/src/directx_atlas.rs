@@ -22,9 +22,9 @@ use gpui::{
 /// 이보다 작은 타일은 항상 패킹 가능하다.
 const MIPMAP_MIN_DIMENSION: i32 = 1024;
 
-pub(crate) struct DirectXAtlas(Mutex<AtlasState<DirectXAtlasTextures>>);
+pub(crate) struct DirectXAtlas(pub(crate) Mutex<AtlasState<DirectXAtlasTextures>>);
 
-struct DirectXAtlasTextures {
+pub(crate) struct DirectXAtlasTextures {
     device: ID3D11Device,
     device_context: ID3D11DeviceContext,
     monochrome_textures: AtlasTextureList<DirectXAtlasTexture>,
@@ -33,6 +33,8 @@ struct DirectXAtlasTextures {
     /// HDR 이미지용 RGBA16F 텍스처 (`AtlasTextureKind::PolychromeHdr`). 8비트 아틀라스와 섞이지 않게
     /// 따로 둔다. Windows 렌더타깃은 아직 8비트라 값이 1.0 에서 잘려 SDR 로 보인다 — 업로드·표시는 된다.
     polychrome_hdr_textures: AtlasTextureList<DirectXAtlasTexture>,
+    pub(crate) fast_opaque_tiles: crate::fast::opaque_tiles::OpaqueTiles,
+    pub(crate) fast_partial_uploads: crate::fast::partial::Uploads,
 }
 
 struct DirectXAtlasTexture {
@@ -56,6 +58,8 @@ impl DirectXAtlas {
             polychrome_textures: Default::default(),
             subpixel_textures: Default::default(),
             polychrome_hdr_textures: Default::default(),
+            fast_opaque_tiles: Default::default(),
+            fast_partial_uploads: Default::default(),
         })))
     }
 
@@ -90,6 +94,8 @@ impl DirectXAtlas {
             textures.monochrome_textures = AtlasTextureList::default();
             textures.polychrome_textures = AtlasTextureList::default();
             textures.subpixel_textures = AtlasTextureList::default();
+            crate::fast::opaque_tiles::OpaqueTiles::clear(&mut textures.fast_opaque_tiles);
+            crate::fast::partial::Uploads::clear(&mut textures.fast_partial_uploads);
         });
     }
 }
@@ -134,10 +140,18 @@ impl AtlasBackend for DirectXAtlasTextures {
         if texture.mipmapped {
             texture.generate_mips(&self.device_context);
         }
+        crate::fast::opaque_tiles::OpaqueTiles::record(
+            &mut self.fast_opaque_tiles,
+            kind,
+            &tile,
+            bytes,
+        );
+        crate::fast::partial::Uploads::record(&mut self.fast_partial_uploads, &tile);
         Ok(tile)
     }
 
     fn remove(&mut self, tile: AtlasTile) {
+        crate::fast::opaque_tiles::OpaqueTiles::forget(&mut self.fast_opaque_tiles, &tile);
         let id = tile.texture_id;
 
         let textures = match id.kind {

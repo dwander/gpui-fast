@@ -291,9 +291,12 @@ fn draw_probe(
         device_context: context,
         atlas: &atlas,
         globals,
-        paths: None,
+        // Drawn like a layer tile: no depth buffer, quads draw opaque rectangles too.
+        depth_scale: None,
     };
+    // As before overdraw culling came: every primitive drawn.
     let mut frame = FrameState::default();
+    frame.skip_occlusion = true;
     let drawn = (|| -> Result<ProbePixels> {
         bind_target(context, &view, &frame_globals, globals)?;
         upload(&target, pipelines, &scene)?;

@@ -1,24 +1,20 @@
 //! Evaluate independent rounded padding edges directly in colour fragments.
 //! Nested scopes append geometry and siblings restore the enclosing stack.
-//! Only actual path batches restart the colour pass; rounded containers do
-//! not allocate textures or encode mask render passes.
+//! Children draw at the enclosing sprite's depth and inherit its clip stack.
 
-use std::{mem, ptr::NonNull};
+use std::{mem, ops::Range, ptr::NonNull};
 
 use anyhow::{Context as _, Result};
-use gpui::{AtlasTextureId, DevicePixels, LayerFrame, PrimitiveBatch, Scene, Size};
+use gpui::{AtlasTextureId, DevicePixels, LayerFrame, Scene, Size};
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::CFRetained;
 use objc2_core_video::CVMetalTexture;
 use objc2_metal::{
-    MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLDevice,
-    MTLRenderCommandEncoder, MTLResourceOptions, MTLTexture,
+    MTLBlendFactor, MTLDevice, MTLRenderCommandEncoder, MTLRenderPipelineColorAttachmentDescriptor,
+    MTLResourceOptions,
 };
 
-use crate::metal_renderer::{
-    InstanceBindings, InstanceBufferWriter, MetalRenderer, new_command_encoder_for_texture,
-    write_instances,
-};
+use crate::metal_renderer::{InstanceBufferWriter, MetalRenderer, write_instances};
 
 const CLIP_TEXTURE_BASE: u32 = 0xF100_0000;
 
@@ -26,7 +22,7 @@ const CLIP_TEXTURE_BASE: u32 = 0xF100_0000;
 /// mutable texture. A stack remains valid when sibling scopes overlap.
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Clip {
+pub(crate) struct Clip {
     bounds: [f32; 4],
     horizontal: [f32; 4],
     vertical: [f32; 4],
@@ -44,11 +40,15 @@ fn group(scene: &Scene, texture: AtlasTextureId) -> Option<&LayerFrame> {
         .find(|frame| frame.key.0 == key && frame.tile_size == 0)
 }
 
-pub(crate) fn has_groups(scene: &Scene) -> bool {
-    scene
-        .polychrome_sprites
-        .iter()
-        .any(|sprite| group(scene, sprite.tile.texture_id).is_some())
+/// Scale the destination by the uncovered fraction of each native view pixel.
+pub(crate) fn configure_native_hole_blend(
+    label: &str,
+    attachment: &MTLRenderPipelineColorAttachmentDescriptor,
+) {
+    if label == "native_views" {
+        attachment.setSourceRGBBlendFactor(MTLBlendFactor::Zero);
+        attachment.setSourceAlphaBlendFactor(MTLBlendFactor::Zero);
+    }
 }
 
 pub(crate) fn default_mask(encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>) {
@@ -62,11 +62,12 @@ pub(crate) fn default_mask(encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>
     }
 }
 
-fn bind(
+/// [PiCell] `pub(crate)`: a blur filter's new encoder binds the clip stack again (`fast/frame.rs`).
+pub(crate) fn bind(
     encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
     clips: &[Clip],
     device: &ProtocolObject<dyn MTLDevice>,
-) {
+) -> Result<()> {
     let count = clips.len() as u32;
     // SAFETY: `count` is live for the call, which copies its bytes.
     unsafe {
@@ -88,10 +89,8 @@ fn bind(
                     MTLResourceOptions::StorageModeShared,
                 )
             };
-            let Some(buffer) = buffer else {
-                log::error!("failed to allocate a {length}-byte rounded clip buffer");
-                return;
-            };
+            let buffer =
+                buffer.with_context(|| format!("allocating {length} bytes for rounded clips"))?;
             // SAFETY: The buffer holds `clips.len()` clips from offset zero, and
             // the encoder retains it until the command buffer completes.
             unsafe {
@@ -99,6 +98,7 @@ fn bind(
             }
         }
     }
+    Ok(())
 }
 
 pub(crate) fn raster_nested_tiles(renderer: &mut MetalRenderer, scene: &Scene) {
@@ -111,212 +111,61 @@ pub(crate) fn raster_nested_tiles(renderer: &mut MetalRenderer, scene: &Scene) {
     }
 }
 
-pub(crate) fn draw(
-    renderer: &mut MetalRenderer,
-    scene: &Scene,
-    bindings: &InstanceBindings,
-    writer: &mut InstanceBufferWriter,
-    texture: &ProtocolObject<dyn MTLTexture>,
-    viewport: Size<DevicePixels>,
-    surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
-) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
-    let queue = renderer.command_queue.clone();
-    let command_buffer = queue.commandBuffer().context("creating command buffer")?;
-    crate::fast::dynamic_textures::encode_uploads(&command_buffer);
-    let alpha = if renderer.opaque { 1. } else { 0. };
-    // [PiCell] A frame with a blur filter draws through the offscreen scene, as upstream's loop
-    // does, and is copied to `texture` at the end.
-    let mut filters = crate::picell_filters::FilterTargets::begin(renderer, scene);
-    let encoder = new_command_encoder_for_texture(
-        &command_buffer,
-        crate::picell_filters::target(&filters, texture),
-        viewport,
-        Some(MTLClearColor {
-            red: 0.,
-            green: 0.,
-            blue: 0.,
-            alpha,
-        }),
-    )?;
-    encode(
-        renderer,
-        scene,
-        bindings,
-        writer,
-        texture,
-        viewport,
-        &command_buffer,
-        &mut Vec::new(),
-        &mut filters,
-        surface_textures,
-        encoder,
-    )?
-    .endEncoding();
-    if let Some(filters) = &filters {
-        filters.finish(renderer, &command_buffer, texture, viewport)?;
-    }
-    Ok(command_buffer)
-}
-
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_tile(
+pub(crate) fn draw_group(
     renderer: &mut MetalRenderer,
     scene: &Scene,
+    texture_id: AtlasTextureId,
+    range: Range<usize>,
     writer: &mut InstanceBufferWriter,
-    texture: &ProtocolObject<dyn MTLTexture>,
     viewport: Size<DevicePixels>,
-    commands: &ProtocolObject<dyn MTLCommandBuffer>,
-    background: MTLClearColor,
-    surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
-) -> Result<()> {
-    // [PiCell] Swaps in tile-sized path textures alone: `update_path_intermediate_textures` would
-    // also leave the blur targets tile-sized for the next frame.
-    renderer.with_tile_path_textures(viewport, |renderer| {
-        let bindings = write_instances(scene, writer)?;
-        let encoder =
-            new_command_encoder_for_texture(commands, texture, viewport, Some(background))?;
-        encode(
-            renderer,
-            scene,
-            &bindings,
-            writer,
-            texture,
-            viewport,
-            commands,
-            &mut Vec::new(),
-            // A scroll layer never holds a filter.
-            &mut None,
-            surface_textures,
-            encoder,
-        )?
-        .endEncoding();
-        Ok(())
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn encode(
-    renderer: &mut MetalRenderer,
-    scene: &Scene,
-    bindings: &InstanceBindings,
-    writer: &mut InstanceBufferWriter,
-    texture: &ProtocolObject<dyn MTLTexture>,
-    viewport: Size<DevicePixels>,
-    commands: &ProtocolObject<dyn MTLCommandBuffer>,
+    // [PiCell] A blur filter in the group's content swaps the encoder (`picell_filters`).
+    encoder: &mut Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>,
     clips: &mut Vec<Clip>,
-    filters: &mut Option<crate::picell_filters::FilterTargets>,
     surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
-    mut encoder: Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>,
-) -> Result<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> {
-    renderer.fast_layers.note_composited(scene);
-    for batch in scene.batches() {
-        bind(&encoder, clips, &renderer.device);
-        match batch {
-            PrimitiveBatch::Shadows(range) => {
-                renderer.draw_shadows(range, bindings, viewport, &encoder)
-            }
-            PrimitiveBatch::Quads(range) => {
-                renderer.draw_quads(range, bindings, viewport, &encoder)
-            }
-            PrimitiveBatch::Underlines(range) => {
-                renderer.draw_underlines(range, bindings, viewport, &encoder)
-            }
-            PrimitiveBatch::MonochromeSprites { texture_id, range } => {
-                renderer.draw_monochrome_sprites(texture_id, range, bindings, viewport, &encoder)
-            }
-            PrimitiveBatch::PolychromeSprites { texture_id, range } => {
-                if let Some(frame) = group(scene, texture_id) {
-                    let child = frame.content.scene().context("rounded clip content")?;
-                    let radii = child
-                        .layers
-                        .frames
-                        .iter()
-                        .find(|frame| frame.key.0 == u32::MAX)
-                        .context("rounded clip geometry")?
-                        .background;
-                    for index in range {
-                        let sprite = &scene.polychrome_sprites[index];
-                        let b = sprite.bounds;
-                        let r = sprite.corner_radii;
-                        clips.push(Clip {
-                            bounds: [b.origin.x.0, b.origin.y.0, b.right().0, b.bottom().0],
-                            horizontal: [
-                                r.top_left.0,
-                                r.top_right.0,
-                                r.bottom_right.0,
-                                r.bottom_left.0,
-                            ],
-                            vertical: [radii.r, radii.g, radii.b, radii.a],
-                        });
-                        let child_bindings = write_instances(child, writer)?;
-                        encoder = encode(
-                            renderer,
-                            child,
-                            &child_bindings,
-                            writer,
-                            texture,
-                            viewport,
-                            commands,
-                            clips,
-                            filters,
-                            surface_textures,
-                            encoder,
-                        )?;
-                        clips.pop();
-                        renderer.fast_layers.note_composited(scene);
-                    }
-                } else {
-                    renderer
-                        .draw_polychrome_sprites(texture_id, range, bindings, viewport, &encoder);
-                }
-            }
-            PrimitiveBatch::Paths(range) => {
-                encoder.endEncoding();
-                let paths = &scene.paths[range];
-                let drawn =
-                    renderer.draw_paths_to_intermediate(paths, writer, viewport, commands)?;
-                // [PiCell] Back to the filter target the batches draw into, when there is one.
-                let target = crate::picell_filters::target(filters, texture);
-                encoder = new_command_encoder_for_texture(commands, target, viewport, None)?;
-                bind(&encoder, clips, &renderer.device);
-                if drawn {
-                    renderer.draw_paths_from_intermediate(paths, writer, viewport, &encoder)?;
-                }
-            }
-            PrimitiveBatch::Surfaces(range) => renderer.draw_surfaces(
-                &scene.surfaces[range.clone()],
-                range.start,
-                bindings,
-                viewport,
-                &encoder,
-                surface_textures,
-            )?,
-            PrimitiveBatch::SubpixelSprites { .. } => unreachable!("Metal uses grayscale glyphs"),
-            // [PiCell] Blur filters, through the targets upstream's loop shares. Each hands back a
-            // new encoder; the next batch binds the clip stack on it again.
-            PrimitiveBatch::BackdropFilters(range) => {
-                if let Some(targets) = filters.as_ref() {
-                    encoder = targets.backdrop_filters(
-                        renderer,
-                        commands,
-                        encoder,
-                        &scene.backdrop_filters[range],
-                        viewport,
-                    )?;
-                }
-            }
-            PrimitiveBatch::FilterBoundary(ix) => {
-                if let Some(targets) = filters.as_mut() {
-                    encoder = targets.boundary(
-                        renderer,
-                        commands,
-                        encoder,
-                        &scene.filter_boundaries[ix],
-                        viewport,
-                    )?;
-                }
-            }
-        }
+    parent_depth: f64,
+    filters: &mut Option<crate::picell_filters::FilterTargets>,
+) -> Result<bool> {
+    let Some(frame) = group(scene, texture_id) else {
+        return Ok(false);
+    };
+    let child = frame.content.scene().context("rounded clip content")?;
+    let radii = child
+        .layers
+        .frames
+        .iter()
+        .find(|frame| frame.key.0 == u32::MAX)
+        .context("rounded clip geometry")?
+        .background;
+    let child_bindings = write_instances(child, writer)?;
+    for sprite in &scene.polychrome_sprites[range] {
+        let b = sprite.bounds;
+        let r = sprite.corner_radii;
+        clips.push(Clip {
+            bounds: [b.origin.x.0, b.origin.y.0, b.right().0, b.bottom().0],
+            horizontal: [
+                r.top_left.0,
+                r.top_right.0,
+                r.bottom_right.0,
+                r.bottom_left.0,
+            ],
+            vertical: [radii.r, radii.g, radii.b, radii.a],
+        });
+        bind(encoder, clips, &renderer.device)?;
+        let drawn = renderer.encode_fast_batches(
+            child,
+            &child_bindings,
+            writer,
+            viewport,
+            encoder,
+            clips,
+            surface_textures,
+            Some(parent_depth),
+            filters,
+        );
+        clips.pop();
+        drawn?;
     }
-    Ok(encoder)
+    bind(encoder, clips, &renderer.device)?;
+    Ok(true)
 }
