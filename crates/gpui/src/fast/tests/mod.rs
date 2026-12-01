@@ -18,6 +18,7 @@ mod misc;
 mod number_shaping;
 mod observers;
 mod oracle;
+mod picell_hover_layout;
 mod pointer;
 mod retained;
 mod retained_bench;

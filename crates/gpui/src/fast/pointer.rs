@@ -38,9 +38,12 @@ pub(crate) fn hit_test(window: &Window, frame: &Frame) -> HitTest {
 /// outside it first (macOS only sends `MouseExited`). Upstream only updates hover styles on
 /// mouse moves, so `hover` and `group_hover` stayed on; clear them on the exit too
 /// (gpui-kit#3552).
+///
+/// [PiCell] `style`: the hover style the state is for.
 pub(crate) fn note_painted_hover(
     state: &Option<std::rc::Rc<std::cell::RefCell<crate::ElementHoverState>>>,
     group: bool,
+    style: Option<&crate::StyleRefinement>,
     hitbox: &crate::HitboxId,
     window: &mut Window,
 ) {
@@ -48,18 +51,32 @@ pub(crate) fn note_painted_hover(
         return;
     };
     let hovered = !window.last_input_was_touch() && hitbox.is_hovered(window);
-    {
+    let previous = {
         let mut state = state.borrow_mut();
-        if group {
-            state.group = hovered;
+        let slot = if group {
+            &mut state.group
         } else {
-            state.element = hovered;
-        }
-    }
+            &mut state.element
+        };
+        std::mem::replace(slot, hovered)
+    };
 
     let state = state.clone();
     let current_view = window.current_view();
     let subtrees = crate::fast::retained::enclosing_retained_subtrees(window);
+    // [PiCell] Layout and prepaint styled the element with `previous`, the hover it was last painted
+    // with: paint is the first to hit test this frame's hitboxes. When it is no longer hovered
+    // without a mouse move — layout moved it out from under a still pointer, a key press hid hover —
+    // a hover style they apply (text color, size, opacity) would stay on until the next one, so its
+    // view is built again once this frame is drawn, as the move would have it (see
+    // [`correct_painted_hovers`]). Becoming hovered that way waits for a move, as upstream has it,
+    // and cannot flip back and forth: built unhovered, it is not corrected again.
+    if previous && !hovered && style.is_some_and(hover_styles_layout) {
+        window
+            .retained_state
+            .hover_corrections
+            .push((current_view, subtrees.clone()));
+    }
     window.on_mouse_event(move |_: &MouseExitEvent, phase, window, cx| {
         if phase != DispatchPhase::Capture {
             return;
@@ -78,4 +95,29 @@ pub(crate) fn note_painted_hover(
             cx.notify(current_view);
         }
     });
+}
+
+/// [PiCell] Builds again, for the next frame, the views whose elements the frame just drawn painted
+/// no longer hovered though it laid them out hovered (see [`note_painted_hover`]), as the mouse move
+/// listener would. Runs once the frame is in place.
+pub(crate) fn correct_painted_hovers(window: &mut Window, cx: &mut crate::App) {
+    for (view, subtrees) in std::mem::take(&mut window.retained_state.hover_corrections) {
+        crate::fast::retained::invalidate_retained_subtrees(window, &subtrees);
+        cx.notify(view);
+    }
+}
+
+/// [PiCell] Whether layout or prepaint applies anything of `style`, a hover style: everything but
+/// what paint draws with this frame's hit test (background, border color and style, shadow,
+/// cursor). A hover style of only those is right as painted, with nothing to build again.
+pub(crate) fn hover_styles_layout(style: &crate::StyleRefinement) -> bool {
+    let mut laid_out = style.clone();
+    laid_out.background = Default::default();
+    laid_out.border_color = Default::default();
+    laid_out.border_style = Default::default();
+    laid_out.border_dashed_length = Default::default();
+    laid_out.border_dashed_gap = Default::default();
+    laid_out.box_shadow = Default::default();
+    laid_out.mouse_cursor = Default::default();
+    laid_out != crate::StyleRefinement::default()
 }

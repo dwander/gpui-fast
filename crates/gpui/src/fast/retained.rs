@@ -289,6 +289,10 @@ pub(crate) struct RetainedState {
     /// When [`crate::TextSystem::add_fonts`] bumps it, retained subtrees and
     /// scroll layers cannot be reused from earlier frames.
     pub(crate) font_generation: Option<usize>,
+    /// [PiCell] The views, with the retained subtrees around, whose elements paint
+    /// found no longer hovered though layout styled them hovered this frame, to be
+    /// built again once it is drawn. See [`crate::fast::pointer::note_painted_hover`].
+    pub(crate) hover_corrections: Vec<(EntityId, SmallVec<[GlobalElementId; 2]>)>,
 }
 
 impl RetainedState {
@@ -309,6 +313,7 @@ impl RetainedState {
             render_writes: FxHashMap::default(),
             installed_input_focus: None,
             font_generation: None,
+            hover_corrections: Vec::new(),
         }
     }
 

@@ -3036,7 +3036,13 @@ impl Interactivity {
                     .and_then(|state| state.hover_state.as_ref())
                     .cloned()
             });
-            crate::fast::pointer::note_painted_hover(&hover_state, false, &hitbox.id, window);
+            crate::fast::pointer::note_painted_hover(
+                &hover_state,
+                false,
+                self.hover_style.as_deref(), // [PiCell]
+                &hitbox.id,
+                window,
+            );
             let current_view = window.current_view();
             let subtrees = crate::fast::retained::enclosing_retained_subtrees(window);
 
@@ -3064,6 +3070,7 @@ impl Interactivity {
                 crate::fast::pointer::note_painted_hover(
                     &hover_state,
                     true,
+                    Some(&*group_hover.style), // [PiCell]
                     &group_hitbox_id,
                     window,
                 );
