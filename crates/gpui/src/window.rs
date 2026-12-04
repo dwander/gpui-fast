@@ -1791,8 +1791,11 @@ impl Window {
 
         match window_bounds {
             WindowBounds::Fullscreen(_) => platform_window.toggle_fullscreen(),
-            WindowBounds::Maximized(_) => platform_window.zoom(),
-            WindowBounds::Windowed(_) => {}
+            // [PiCell] `zoom` is a toggle on macOS (`-[NSWindow zoom:]`): a window whose restored
+            // bounds already fill the visible frame counts as zoomed, and zooming it *unzooms* it
+            // (1680×963 → 1660×943, measured). Only zoom a window that is not maximized yet.
+            WindowBounds::Maximized(_) if !platform_window.is_maximized() => platform_window.zoom(),
+            WindowBounds::Maximized(_) | WindowBounds::Windowed(_) => {}
         }
 
         let accessibility_force_disabled = cx.accessibility_force_disabled;

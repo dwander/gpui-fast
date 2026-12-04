@@ -1423,7 +1423,27 @@ impl MacWindow {
             // Although we already specified the position using `initWithContentRect_styleMask_backing_defer_screen_`,
             // the window position might be incorrect if the main screen (the screen that contains the window that has focus)
             //  is different from the primary screen.
-            let _: () = msg_send![native_window, setFrameTopLeftPoint: window_rect.origin];
+            //
+            // [PiCell] Place the whole frame, not just its top-left point. `window_rect` is in
+            // global coordinates, but with `screen:` AppKit reads it relative to that screen, so
+            // on a display whose origin is not (0, 0) the window starts off every screen and
+            // `orderFront` above squeezes it into the main screen (2560×2073 on a secondary
+            // display became 1680×1020, measured). Moving only the corner kept that squeezed
+            // size. The frame size is what the content rect asks for; constraining against the
+            // target screen keeps AppKit's on-screen rule, but for the right screen.
+            let content_frame: NSRect =
+                msg_send![native_window, frameRectForContentRect: window_rect];
+            let frame_size = content_frame.size;
+            let frame = NSRect::new(
+                NSPoint::new(window_rect.origin.x, window_rect.origin.y - frame_size.height),
+                frame_size,
+            );
+            let frame: NSRect = msg_send![
+                native_window,
+                constrainFrameRect: frame,
+                toScreen: target_screen.as_deref()
+            ];
+            let _: () = msg_send![native_window, setFrame: frame, display: Bool::NO];
             {
                 let mut window_state = window.0.lock();
                 window_state.move_traffic_light();
