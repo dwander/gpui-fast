@@ -434,7 +434,7 @@ pub(crate) fn is_keypad_event(native_event: &NSEvent) -> bool {
     keypad_key(native_event.keyCode()).is_some()
 }
 
-fn parse_keystroke(native_event: &NSEvent) -> Keystroke {
+pub(super) fn parse_keystroke(native_event: &NSEvent) -> Keystroke {
     let characters = unsafe {
         let characters: *mut AnyObject = msg_send![native_event, charactersIgnoringModifiers];
         characters.to_str().to_string()

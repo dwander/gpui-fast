@@ -9,12 +9,13 @@ use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use gpui::{
     AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, ExternalDragPayload,
-    ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource, KeyDownEvent, Keystroke,
-    Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal, PlatformInput,
-    PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
-    SharedString, Size, SystemWindowTab, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControlArea, WindowKind, WindowParams, WindowVisibility, point, px, size,
+    ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource, KeyDownEvent,
+    KeybindingKeystroke, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal,
+    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel,
+    RequestFrameOptions, SharedString, Size, SystemWindowTab, WindowAppearance,
+    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowKind, WindowParams,
+    WindowVisibility, point, px, size,
 };
 #[cfg(any(test, feature = "test-support"))]
 use image::RgbaImage;
@@ -51,7 +52,7 @@ use objc2_app_kit::{
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{
     NSArray, NSInteger, NSNotFound, NSOperatingSystemVersion, NSPoint, NSProcessInfo, NSRect,
-    NSSize, NSString, NSUInteger, NSURL,
+    NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSUInteger, NSURL,
 };
 use objc2_uniform_type_identifiers::{UTType, UTTypeData, UTTypeFolder};
 use parking_lot::Mutex;
@@ -80,7 +81,7 @@ pub(crate) const WINDOW_STATE_IVAR: &CStr = c"windowState";
 static RESTORES_WORKSPACE_AT_LAUNCH_DEFAULT: Once = Once::new();
 
 static mut WINDOW_CLASS: *const AnyClass = ptr::null();
-static mut PANEL_CLASS: *const AnyClass = ptr::null();
+pub(crate) static mut PANEL_CLASS: *const AnyClass = ptr::null();
 static mut VIEW_CLASS: *const AnyClass = ptr::null();
 static mut BLURRED_VIEW_CLASS: *const AnyClass = ptr::null();
 static mut WINDOW_STATE_ARCHIVER_DELEGATE_CLASS: *const AnyClass = ptr::null();
@@ -272,6 +273,7 @@ unsafe fn build_classes() {
                 character_index_for_point as extern "C" fn(_, Sel, NSPoint) -> NSUInteger,
             );
             native_views::add_view_methods(&mut decl);
+            crate::quick_look::add_view_methods(&mut decl);
             decl.register()
         };
         crate::fast::composition::build_overlay_view_class();
@@ -663,7 +665,7 @@ pub(crate) enum FrameSource {
 }
 
 pub(crate) struct MacWindowState {
-    handle: AnyWindowHandle,
+    pub(crate) handle: AnyWindowHandle,
     pub(crate) foreground_executor: ForegroundExecutor,
     background_executor: BackgroundExecutor,
     pub(crate) native_window: *mut AnyObject,
@@ -1032,7 +1034,7 @@ impl MacWindowState {
 }
 
 pub(crate) struct MacWindow(
-    Rc<Mutex<MacWindowState>>,
+    pub(crate) Rc<Mutex<MacWindowState>>,
     MainThreadMarker,
     /// The view link's frame waker, kept outside the lock so waking never
     /// waits on it. `None` when a `CVDisplayLink` paces frames.
@@ -1064,6 +1066,7 @@ impl MacWindow {
         renderer_context: renderer::Context,
         marker: MainThreadMarker,
     ) -> Result<Self> {
+        let (focus, show, fast_popup) = crate::fast::anchored_popup::prepare(&kind, focus, show);
         let fast_renderer_context = renderer_context.clone();
         autoreleasepool(|_| unsafe {
             let renderer = renderer::new_renderer(renderer_context, false, use_display_p3)?;
@@ -1103,9 +1106,10 @@ impl MacWindow {
                 WindowKind::Normal => {
                     msg_send![WINDOW_CLASS, alloc]
                 }
-                // `AnchoredPopup` is rejected in `MacPlatform::open_window`, grouped here only
-                // for exhaustiveness.
-                WindowKind::PopUp | WindowKind::AnchoredPopup(_) => {
+                WindowKind::AnchoredPopup(ref fast_options) => {
+                    crate::fast::anchored_popup::alloc_panel(fast_options, &mut style_mask)
+                }
+                WindowKind::PopUp => {
                     style_mask |= NSWindowStyleMask::NonactivatingPanel;
                     msg_send![PANEL_CLASS, alloc]
                 }
@@ -1351,8 +1355,6 @@ impl MacWindow {
                         let _: () = msg_send![native_window, setTabbingIdentifier:ptr::null_mut::<AnyObject>()];
                     }
                 }
-                // `AnchoredPopup` is rejected in `MacPlatform::open_window`, grouped here only
-                // for exhaustiveness.
                 WindowKind::PopUp | WindowKind::AnchoredPopup(_) => {
                     add_mouse_tracking_area(tracking_view);
 
@@ -1455,7 +1457,7 @@ impl MacWindow {
                 window_state.sheet_parent = sheet_parent;
             }
 
-            Ok(window)
+            crate::fast::anchored_popup::attach(window, fast_popup)
         })
     }
 
@@ -1571,6 +1573,30 @@ impl Drop for MacWindow {
 fn if_window_not_closed(closed: Arc<AtomicBool>, f: impl FnOnce()) {
     if !closed.load(Ordering::Acquire) {
         f();
+    }
+}
+
+/// Runs `f` on the main thread from the run loop instead of the main dispatch queue.
+/// Must be called on the main thread.
+///
+/// Use this instead of a foreground task for AppKit calls that wait in a nested event
+/// loop. The foreground executor runs on the main dispatch queue, which doesn't drain
+/// inside one of its own blocks, so nothing delivered through it can arrive during the wait.
+fn perform_on_main_run_loop(f: impl FnOnce() + 'static) {
+    let f = Cell::new(Some(f));
+    let block = RcBlock::new(move || {
+        if let Some(f) = f.take() {
+            f();
+        }
+    });
+    // SAFETY: the run loop copies the block and runs it on the main thread.
+    unsafe {
+        let modes = NSArray::from_slice(&[NSRunLoopCommonModes]);
+        let _: () = msg_send![
+            &NSRunLoop::mainRunLoop(),
+            performInModes: &*modes,
+            block: &*block
+        ];
     }
 }
 
@@ -2130,6 +2156,38 @@ impl PlatformWindow for MacWindow {
         self.0.lock().move_traffic_light();
     }
 
+    fn can_preview_files(&self) -> bool {
+        true
+    }
+
+    fn preview_file(&self, path: &std::path::Path, dismiss_keystrokes: Vec<KeybindingKeystroke>) {
+        if !path.is_absolute() {
+            return;
+        }
+        let Some(url) = NSURL::from_file_path(path) else {
+            return;
+        };
+        let this = self.0.lock();
+        // Holding the shortcut that closed the panel sends its repeats here, which would reopen it.
+        if this
+            .native_window()
+            .currentEvent()
+            .is_some_and(|event| event.r#type() == NSEventType::KeyDown && event.isARepeat())
+        {
+            return;
+        }
+        let view = this.native_view;
+        let closed = this.closed.clone();
+        // Quick Look waits for the preview in a nested event loop when it opens. From a
+        // foreground task that wait times out, and the panel opens empty and then resizes.
+        perform_on_main_run_loop(move || {
+            if_window_not_closed(closed, || {
+                // SAFETY: the open window still owns the view, and this is the main thread.
+                unsafe { crate::quick_look::show(view.as_ref(), &url, dismiss_keystrokes) }
+            });
+        });
+    }
+
     fn show_character_palette(&self) {
         let this = self.0.lock();
         let window = this.native_window;
@@ -2327,6 +2385,7 @@ impl PlatformWindow for MacWindow {
         let native_view_layout = native_views::plan_layout(&this, scene);
         native_views::update_background(&mut this, scene);
         native_views::scene_drawn(&mut this, scene);
+        crate::fast::anchored_popup::drawn(&this);
         this.renderer.draw(scene);
         drop(this);
         native_views::apply_layout(&self.0, native_view_layout);
@@ -2344,6 +2403,14 @@ impl PlatformWindow for MacWindow {
 
     fn set_focused_native_view(&self, id: Option<gpui::NativeViewId>) {
         native_views::set_focused(&self.0, id);
+    }
+
+    fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
+        crate::fast::anchored_popup::set_input_region(self, region)
+    }
+
+    fn popup_host(&self) -> Option<&dyn gpui::PlatformPopupHost> {
+        Some(self)
     }
 
     fn on_hit_test_native_view(
@@ -2804,7 +2871,7 @@ fn current_capslock() -> Capslock {
     }
 }
 
-unsafe fn is_gpui_window(window: *mut AnyObject) -> bool {
+pub(crate) unsafe fn is_gpui_window(window: *mut AnyObject) -> bool {
     unsafe {
         msg_send![window, isKindOfClass: WINDOW_CLASS]
             || msg_send![window, isKindOfClass: PANEL_CLASS]
@@ -3253,6 +3320,9 @@ pub(crate) extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_even
         }
         _ => {}
     }
+    if lock.native_views.is_delivering_press_kept_by_gpui() {
+        return;
+    }
     let event = unsafe { platform_input_from_native(native_event, Some(window_height)) };
 
     if let Some(mut event) = event {
@@ -3447,6 +3517,14 @@ extern "C" fn window_did_change_occlusion_state(this: &AnyObject, _: Sel, _: *mu
         .occlusionState()
         .contains(NSWindowOcclusionState::Visible)
     {
+        if let FrameSource::View(frames) = &lock.frame_source {
+            let frames = frames.clone();
+            let native_view = lock.native_view.cast::<NSView>();
+            // AppKit may call back into the view while creating the link.
+            drop(lock);
+            rebuild_view_display_link(&frames, native_view);
+            lock = window_state.lock();
+        }
         lock.move_traffic_light();
         lock.start_display_link();
     } else {
@@ -3456,6 +3534,27 @@ extern "C" fn window_did_change_occlusion_state(this: &AnyObject, _: Sel, _: *mu
     // The only visibility source: AppKit posts this for covering, minimizing,
     // hiding, Space switches, and display sleep alike.
     report_visibility(&window_state);
+}
+
+/// Replaces the view's `CADisplayLink` when its window becomes visible.
+///
+/// Works around a macOS bug: when a display wakes or reconnects and keeps its
+/// `CGDirectDisplayID`, AppKit's view display link can stay bound to the display
+/// object macOS discarded, so it reports itself unpaused but never fires again.
+/// AppKit only rebinds the link when the window's display ID changes, which is
+/// why moving the window to another display revived it. macOS occludes windows
+/// while their display sleeps or reconnects and marks them visible once it is
+/// ready, so a link created then binds to the live display.
+fn rebuild_view_display_link(frames: &DisplayLinkFrames, native_view: NonNull<NSView>) {
+    frames.rebuild(|target, selector| {
+        // The window is visible, so its `GPUIView` is alive, and `DisplayLink`
+        // supplies a target implementing `selector`.
+        unsafe {
+            native_view
+                .as_ref()
+                .displayLinkWithTarget_selector(target, selector)
+        }
+    });
 }
 
 extern "C" fn window_did_resize(this: &AnyObject, _: Sel, _: *mut AnyObject) {
@@ -3696,16 +3795,20 @@ extern "C" fn window_should_close(this: &AnyObject, _: Sel, _: *mut AnyObject) -
 
 extern "C" fn close_window(this: &AnyObject, _: Sel) {
     unsafe {
-        let (close_callback, simple_fullscreen_state) = {
+        let (native_view, close_callback, simple_fullscreen_state) = {
             let window_state = get_window_state(this);
             let mut lock = window_state.as_ref().lock();
-            lock.closed.store(true, Ordering::Release);
+            let was_closed = lock.closed.swap(true, Ordering::AcqRel);
             (
+                (!was_closed).then_some(lock.native_view),
                 lock.close_callback.take(),
                 lock.simple_fullscreen_state.take(),
             )
         };
 
+        if let Some(native_view) = native_view {
+            crate::quick_look::window_will_close(native_view.as_ref());
+        }
         if simple_fullscreen_state.is_some() {
             pop_simple_fullscreen_presentation_options();
         }

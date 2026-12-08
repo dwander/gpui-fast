@@ -15,8 +15,7 @@ use gpui::{
     CursorStyle, CustomCursorImage, ForegroundExecutor, GraphicalEnvironment, KeyContext, Keymap,
     Menu, MenuItem, OsMenu, OwnedMenu, PathPromptOptions, Platform, PlatformDisplay,
     PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, PowerMode,
-    Result, SystemMenuType, Task, ThermalState, WindowAppearance, WindowKind, WindowParams,
-    WindowingRequest, popup::PopupNotSupportedError,
+    Result, SystemMenuType, Task, ThermalState, WindowAppearance, WindowParams, WindowingRequest,
 };
 use gpui_apple::{
     keychain,
@@ -632,18 +631,7 @@ impl Platform for MacPlatform {
             .unwrap_or_else(|| std::env::current_exe().unwrap());
 
         // Wait until this process has exited and then re-open this path.
-        let script = r#"
-            while kill -0 $0 2> /dev/null; do
-                sleep 0.1
-            done
-            app_path="$1"
-            shift
-            if (($# > 0)); then
-                open "$app_path" --args "$@"
-            else
-                open "$app_path"
-            fi
-        "#;
+        let script = crate::fast::restart::SCRIPT;
 
         #[allow(
             clippy::disallowed_methods,
@@ -770,12 +758,6 @@ impl Platform for MacPlatform {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> Result<Box<dyn PlatformWindow>> {
-        // Native popups are not implemented on macOS yet. Rejecting lets callers fall back to
-        // gpui's in-window popovers.
-        if let WindowKind::AnchoredPopup(_) = options.kind {
-            return Err(PopupNotSupportedError.into());
-        }
-
         let (cursor_visible, foreground_executor, background_executor, renderer_context) = {
             let guard = self.0.lock();
             (

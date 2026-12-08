@@ -445,6 +445,12 @@ impl WgpuContext {
             .contains(wgpu::Features::DUAL_SOURCE_BLENDING);
 
         let mut required_features = wgpu::Features::empty();
+        // Lets benchmarks measure frames on the GPU when the adapter supports it.
+        #[cfg(feature = "bench-support")]
+        {
+            required_features |= adapter.features()
+                & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::PIPELINE_STATISTICS_QUERY);
+        }
         if dual_source_blending {
             required_features |= wgpu::Features::DUAL_SOURCE_BLENDING;
         } else {
@@ -677,13 +683,17 @@ impl WgpuContext {
         let (surface_config, _, _) =
             WgpuRenderer::surface_configuration(surface, adapter, &device, config)?;
         let error_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let out_of_memory_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
 
         surface.configure(&device, &surface_config);
 
-        let error = error_scope.pop().await;
+        let out_of_memory_error = out_of_memory_scope.pop().await;
+        let error = error_scope.pop().await.or(out_of_memory_error);
         if let Some(e) = error {
             anyhow::bail!("surface configuration failed: {e}");
         }
+
+        crate::fast::vertex_storage_probe::check(adapter, &device, surface_config.format).await?;
 
         Ok((
             device,
@@ -739,7 +749,7 @@ impl WgpuContext {
         Self::requires_texture_instance_data(&self.adapter)
     }
 
-    fn requires_texture_instance_data(adapter: &wgpu::Adapter) -> bool {
+    pub(crate) fn requires_texture_instance_data(adapter: &wgpu::Adapter) -> bool {
         if adapter.get_info().backend != wgpu::Backend::Gl {
             return false;
         }

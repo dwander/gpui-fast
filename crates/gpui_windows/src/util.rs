@@ -13,6 +13,7 @@ use windows::{
             BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
             DeleteObject, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MonitorFromPoint,
         },
+        System::SystemInformation::OSVERSIONINFOW,
         UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
         UI::WindowsAndMessaging::*,
     },
@@ -341,6 +342,22 @@ pub(crate) fn system_appearance() -> Result<WindowAppearance> {
 #[inline(always)]
 fn is_color_light(color: &Color) -> bool {
     ((5 * color.G as u32) + (2 * color.R as u32) + color.B as u32) > (8 * 128)
+}
+
+/// Returns the build number of the running Windows OS, or 0 if it can't be determined.
+pub(crate) fn windows_build_number() -> u32 {
+    let mut version = OSVERSIONINFOW {
+        dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
+        ..Default::default()
+    };
+    // `RtlGetVersion` is used over `GetVersionEx`, which lies about the version for
+    // applications that aren't manifested for it.
+    let status = unsafe { windows::Wdk::System::SystemServices::RtlGetVersion(&mut version) };
+    if let Err(error) = status.ok() {
+        log::error!("Failed to query the Windows version: {error}");
+        return 0;
+    }
+    version.dwBuildNumber
 }
 
 #[cfg(test)]

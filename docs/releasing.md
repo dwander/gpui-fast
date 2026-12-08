@@ -1,8 +1,9 @@
 # Publishing gpui-fast
 
-The release workflow publishes nine crates to crates.io: `gpui-fast`,
-`gpui-fast-macros`, `gpui-fast-apple`, `gpui-fast-wgpu`, `gpui-fast-macos`,
-`gpui-fast-linux`, `gpui-fast-windows`, `gpui-fast-web` and `gpui-fast-platform`.
+The release workflow publishes ten crates to crates.io: `gpui-fast`,
+`gpui-fast-macros`, `gpui-fast-apple`, `gpui-fast-wgpu`, `gpui-fast-d3d11`,
+`gpui-fast-macos`, `gpui-fast-linux`, `gpui-fast-windows`, `gpui-fast-web` and
+`gpui-fast-platform`.
 The macro crate preserves upstream's generated `gpui::` paths, including when
 an application also depends on GPUI Kit. Unmodified support crates use the
 published `gpui-pre-*` snapshot pinned in `release.toml`.
@@ -13,8 +14,8 @@ The first release is `v0.1.0`. Every release version comes from its Git tag;
 neither upstream Cargo manifests nor `release.toml` store the release version.
 Tags must point to commits already merged into `main`.
 
-1. Configure the repository Actions secret `CARGO_REGISTRY_TOKEN` with a
-   crates.io token permitted to publish all nine package names. The first
+1. Configure the native-shell/publisher Actions secret `CARGO_REGISTRY_TOKEN` with a
+   crates.io token permitted to publish all ten package names. The first
    publication also needs permission to create those packages.
 2. Merge the release workflow and subsequent release changes through a PR.
 3. Create and push a tag on the desired commit:
@@ -29,14 +30,19 @@ backend on nightly (matching upstream's Web example), and then publishes in
 dependency order. Cargo verifies each unpacked package before uploading it
 and waits until its version is available in the registry index.
 
+Tagged releases run on GitHub-hosted runners in native-shell/publisher. The source
+workflow dispatches the release using `NATIVE_SHELL_DISPATCH_TOKEN`. Linux and Windows
+validation gate publication, and macOS validates alongside them. To retry, run
+`gh workflow run gpui-fast.yml -R native-shell/publisher -f tag=vX.Y.Z -f dry_run=false`.
+
 Changes to release configuration also run the validation jobs on pull requests,
 using version `0.999.0` for rehearsal, above any published release so that
 sibling requirements resolve to the packages being rehearsed rather than to
 releases on crates.io; the publish job is disabled for PRs.
 Validation includes `cargo publish --workspace --dry-run`, which packages and
-builds all nine archives against Cargo's temporary registry without uploading
+builds all ten archives against Cargo's temporary registry without uploading
 anything. Packaging the entire workspace supports unpublished sibling packages.
-The `release-crates` Actions artifact contains the nine rehearsed `.crate`
+The `release-crates` Actions artifact contains the ten rehearsed `.crate`
 archives for inspection.
 
 After the workflow is merged into `main`, it can also be run manually against
@@ -48,7 +54,7 @@ local rehearsal to test before creating that tag.
 
 `bun script/prepare-release.ts --tag v0.1.0` generates `target/release-workspace`.
 Only these generated copies receive package names, compatible sibling versions,
-registry dependency substitutions, repository/homepage URLs, descriptions,
+registry dependency substitutions, repository URLs, descriptions,
 READMEs and license files. Original manifests and Rust source stay unchanged.
 Published metadata retains upstream authors and adds Longbridge;
 the bundled license retains Zed's copyright and credits Longbridge's contributions.
