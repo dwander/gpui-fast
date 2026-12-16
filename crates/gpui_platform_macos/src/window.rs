@@ -724,10 +724,11 @@ pub(crate) struct MacWindowState {
     app_owns_titlebar_drag: bool,
     fullscreen_restore_bounds: Bounds<Pixels>,
     is_exiting_fullscreen: bool,
-    /// [PiCell] Between `windowWill{Enter,Exit}FullScreen:` and the transition's end. AppKit
-    /// resizes the window once as it starts and animates a snapshot of the frame drawn then
-    /// (`PlatformWindow::settles_frame`).
-    in_fullscreen_transition: bool,
+    /// [PiCell] When `toggle_fullscreen` asked for the full-screen transition under way, or
+    /// `windowWill{Enter,Exit}FullScreen:` started it, until it ends. AppKit resizes the window
+    /// once as it starts and animates a snapshot of the frame drawn then
+    /// (`PlatformWindow::settles_frame`, `holds_own_frames`).
+    fullscreen_transition: Option<std::time::Instant>,
     pub(crate) simple_fullscreen_state: Option<SimpleFullscreenState>,
     move_tab_to_new_window_callback: Option<Box<dyn FnMut()>>,
     merge_all_windows_callback: Option<Box<dyn FnMut()>>,
@@ -914,6 +915,24 @@ impl MacWindowState {
             buttons.minimize.updateTrackingAreas();
             buttons.zoom.updateTrackingAreas();
         }
+    }
+
+    /// [PiCell] Whether a full-screen transition is under way (`fullscreen_transition`).
+    fn in_fullscreen_transition(&self) -> bool {
+        self.fullscreen_transition.is_some()
+    }
+
+    /// [PiCell] Whether the frames GPUI draws on its own — at a display-link tick or right after
+    /// input — wait until the full-screen transition under way ends. AppKit asks for the frame it
+    /// shows with the transition's resize (`displayLayer:`, presented in the transaction and
+    /// settled); a frame of GPUI's own around it is presented outside the transaction and can
+    /// reach the screen after it, unsettled, and then stays there for the whole animation (the
+    /// dock still laid out for the old size, measured: one in three exits of the viewer on a
+    /// second screen). The wait ends at `FULLSCREEN_TRANSITION_HOLD_LIMIT` if AppKit never says
+    /// the transition ended.
+    fn holds_own_frames(&self) -> bool {
+        self.fullscreen_transition
+            .is_some_and(|started| started.elapsed() < FULLSCREEN_TRANSITION_HOLD_LIMIT)
     }
 
     pub(crate) fn start_display_link(&mut self) {
@@ -1274,7 +1293,7 @@ impl MacWindow {
                     app_owns_titlebar_drag,
                     fullscreen_restore_bounds: Bounds::default(),
                     is_exiting_fullscreen: false,
-                    in_fullscreen_transition: false,
+                    fullscreen_transition: None,
                     simple_fullscreen_state: None,
                     move_tab_to_new_window_callback: None,
                     merge_all_windows_callback: None,
@@ -2271,11 +2290,31 @@ impl PlatformWindow for MacWindow {
     }
 
     fn toggle_fullscreen(&self) {
-        let this = self.0.lock();
+        let mut this = self.0.lock();
+        // [PiCell] From the request on: the frame GPUI would draw right after the key that asked
+        // for it is not settled — a view laid out by a size it measured before the transition
+        // (the dock, not drawn while a full-screen viewer covered it) showed at its old size in
+        // a corner for a frame. The task below presents the settled frame instead.
+        this.fullscreen_transition = Some(std::time::Instant::now());
         let window = this.native_window;
+        let view = this.native_view;
         let closed = this.closed.clone();
+        let background = this.foreground_executor.background_executor();
+        let settle = fullscreen_snapshot_settle(window);
         this.foreground_executor
             .spawn(async move {
+                // [PiCell] AppKit starts the transition from what the screen shows of the window
+                // as `toggleFullScreen:` arrives and crossfades it into the frame drawn at the new
+                // size. An app that lays itself out for full screen as it asks for it (a viewer
+                // dropping its panels) had drawn that only into frames not yet on screen, so the
+                // transition started from the old layout and the photo sat in two places through
+                // the crossfade. Present the window's current state, let the window server put
+                // it on screen, then ask.
+                if_window_not_closed(closed.clone(), || unsafe {
+                    draw_for_appkit(view.as_ref(), true);
+                    let _: () = msg_send![class!(CATransaction), flush];
+                });
+                background.timer(settle).await;
                 if_window_not_closed(closed, || unsafe {
                     let _: () = msg_send![window, toggleFullScreen: ptr::null_mut::<AnyObject>()];
                 })
@@ -3632,7 +3671,7 @@ extern "C" fn window_will_enter_fullscreen(this: &AnyObject, _: Sel, _: *mut Any
     let mut lock = window_state.as_ref().lock();
     lock.fullscreen_restore_bounds = lock.bounds();
     lock.is_exiting_fullscreen = false;
-    lock.in_fullscreen_transition = true;
+    lock.fullscreen_transition = Some(std::time::Instant::now());
     lock.pre_fullscreen_traffic_light_frames = lock.traffic_light_frames;
     lock.restore_traffic_light();
     lock.apply_fullscreen_titlebar_opacity();
@@ -3640,13 +3679,13 @@ extern "C" fn window_will_enter_fullscreen(this: &AnyObject, _: Sel, _: *mut Any
 
 extern "C" fn window_did_enter_fullscreen(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let window_state = unsafe { get_window_state(this) };
-    window_state.as_ref().lock().in_fullscreen_transition = false;
+    window_state.as_ref().lock().fullscreen_transition = None;
 }
 
 extern "C" fn window_did_fail_to_enter_fullscreen(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
-    lock.in_fullscreen_transition = false;
+    lock.fullscreen_transition = None;
     lock.restore_windowed_titlebar_transparency();
     lock.traffic_light_frames = lock.pre_fullscreen_traffic_light_frames.take();
     lock.move_traffic_light();
@@ -3656,7 +3695,7 @@ extern "C" fn window_will_exit_fullscreen(this: &AnyObject, _: Sel, _: *mut AnyO
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
     lock.is_exiting_fullscreen = true;
-    lock.in_fullscreen_transition = true;
+    lock.fullscreen_transition = Some(std::time::Instant::now());
     lock.restore_windowed_titlebar_transparency();
     lock.move_traffic_light();
 }
@@ -3665,7 +3704,7 @@ extern "C" fn window_did_fail_to_exit_fullscreen(this: &AnyObject, _: Sel, _: *m
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
     lock.is_exiting_fullscreen = false;
-    lock.in_fullscreen_transition = false;
+    lock.fullscreen_transition = None;
     if lock.is_fullscreen() {
         lock.apply_fullscreen_titlebar_opacity();
     }
@@ -3678,7 +3717,7 @@ extern "C" fn window_did_exit_fullscreen(this: &AnyObject, _: Sel, _: *mut AnyOb
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
     lock.is_exiting_fullscreen = false;
-    lock.in_fullscreen_transition = false;
+    lock.fullscreen_transition = None;
     // Moving the buttons during the transition captures their fullscreen frames.
     // Keep using the native windowed frames when restoring them on the next entry.
     lock.traffic_light_frames = lock.pre_fullscreen_traffic_light_frames.take();
@@ -3948,6 +3987,40 @@ extern "C" fn set_frame_size(this: &AnyObject, _: Sel, size: NSSize) {
     };
 }
 
+/// [PiCell] The longest a full-screen transition holds GPUI's own frames (`holds_own_frames`) —
+/// AppKit's animation takes about half a second.
+const FULLSCREEN_TRANSITION_HOLD_LIMIT: Duration = Duration::from_secs(1);
+
+/// [PiCell] How long `toggle_fullscreen` waits after presenting the window's state for the window
+/// server to show it, so the transition starts from it: two refreshes of the window's screen at
+/// its slowest rate.
+fn fullscreen_snapshot_settle(window: *mut AnyObject) -> Duration {
+    const REFRESHES: f64 = 2.0;
+    /// The refresh interval of a screen that does not say (before macOS 12): 60 Hz.
+    const FALLBACK_INTERVAL: f64 = 1.0 / 60.0;
+    /// The longest interval waited for, whatever a screen says: 24 Hz.
+    const LONGEST_INTERVAL: f64 = 1.0 / 24.0;
+    let interval = unsafe {
+        let screen: *mut AnyObject = msg_send![window, screen];
+        let answers = !screen.is_null() && {
+            let answers: Bool = msg_send![screen, respondsToSelector: sel!(maximumRefreshInterval)];
+            answers.as_bool()
+        };
+        if answers {
+            let interval: f64 = msg_send![screen, maximumRefreshInterval];
+            interval
+        } else {
+            FALLBACK_INTERVAL
+        }
+    };
+    let interval = if interval > 0.0 {
+        interval.min(LONGEST_INTERVAL)
+    } else {
+        FALLBACK_INTERVAL
+    };
+    Duration::from_secs_f64(interval * REFRESHES)
+}
+
 thread_local! {
     /// [PiCell] The view whose `displayLayer:` is drawing a frame that settles before it is
     /// presented (`PlatformWindow::settles_frame`), 0 otherwise.
@@ -3955,6 +4028,13 @@ thread_local! {
 }
 
 extern "C" fn display_layer(this: &AnyObject, _: Sel, _: *mut AnyObject) {
+    draw_for_appkit(this, false);
+}
+
+/// Draws the window's frame and presents it in the current Core Animation transaction, as AppKit
+/// asks for in `displayLayer:`. With `require_presentation` the last scene is presented again
+/// when nothing changed since it was drawn.
+fn draw_for_appkit(this: &AnyObject, require_presentation: bool) {
     let signal_at = PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.lock();
@@ -3966,7 +4046,7 @@ extern "C" fn display_layer(this: &AnyObject, _: Sel, _: *mut AnyObject) {
         // drags an edge (also a live resize, but outside a transition): every step would draw
         // twice or three times, and the step after shows the settled layout anyway.
         let in_live_resize: Bool = unsafe { msg_send![this, inLiveResize] };
-        let settles = lock.in_fullscreen_transition || !in_live_resize.as_bool();
+        let settles = lock.in_fullscreen_transition() || !in_live_resize.as_bool();
         drop(lock);
         let settling = if settles {
             this as *const AnyObject as usize
@@ -3977,6 +4057,7 @@ extern "C" fn display_layer(this: &AnyObject, _: Sel, _: *mut AnyObject) {
         callback(RequestFrameOptions {
             signal_at,
             signal_source: FrameRequestSource::NativeCallback,
+            require_presentation,
             ..Default::default()
         });
         SETTLING_VIEW.set(outer);
@@ -3994,6 +4075,9 @@ extern "C" fn step(view: *mut c_void) {
     let view = view as *mut AnyObject;
     let window_state = unsafe { get_window_state(&*view) };
     let mut lock = window_state.lock();
+    if lock.holds_own_frames() {
+        return;
+    }
 
     if let Some(mut callback) = lock.request_frame_callback.take() {
         let signal = match &lock.frame_source {
@@ -4019,6 +4103,9 @@ extern "C" fn step(view: *mut c_void) {
 fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
     let signal_at = PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
     let mut lock = window_state.lock();
+    if lock.holds_own_frames() {
+        return;
+    }
     let FrameSource::View(frames) = &lock.frame_source else {
         return;
     };
@@ -4047,6 +4134,9 @@ fn draw_after_input(this: &AnyObject) {
     let signal_at = PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.lock();
+    if lock.holds_own_frames() {
+        return;
+    }
     let FrameSource::View(view_link) = &lock.frame_source else {
         return;
     };
