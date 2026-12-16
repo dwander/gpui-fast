@@ -443,6 +443,10 @@ unsafe fn build_window_class(name: &CStr, superclass: &AnyClass) -> *const AnyCl
             window_will_enter_fullscreen as extern "C" fn(_, Sel, *mut AnyObject),
         );
         decl.add_method(
+            sel!(windowDidEnterFullScreen:),
+            window_did_enter_fullscreen as extern "C" fn(_, Sel, *mut AnyObject),
+        );
+        decl.add_method(
             sel!(windowDidFailToEnterFullScreen:),
             window_did_fail_to_enter_fullscreen as extern "C" fn(_, Sel, *mut AnyObject),
         );
@@ -720,6 +724,10 @@ pub(crate) struct MacWindowState {
     app_owns_titlebar_drag: bool,
     fullscreen_restore_bounds: Bounds<Pixels>,
     is_exiting_fullscreen: bool,
+    /// [PiCell] Between `windowWill{Enter,Exit}FullScreen:` and the transition's end. AppKit
+    /// resizes the window once as it starts and animates a snapshot of the frame drawn then
+    /// (`PlatformWindow::settles_frame`).
+    in_fullscreen_transition: bool,
     pub(crate) simple_fullscreen_state: Option<SimpleFullscreenState>,
     move_tab_to_new_window_callback: Option<Box<dyn FnMut()>>,
     merge_all_windows_callback: Option<Box<dyn FnMut()>>,
@@ -1266,6 +1274,7 @@ impl MacWindow {
                     app_owns_titlebar_drag,
                     fullscreen_restore_bounds: Bounds::default(),
                     is_exiting_fullscreen: false,
+                    in_fullscreen_transition: false,
                     simple_fullscreen_state: None,
                     move_tab_to_new_window_callback: None,
                     merge_all_windows_callback: None,
@@ -1915,6 +1924,11 @@ impl PlatformWindow for MacWindow {
 
     fn scale_factor(&self) -> f32 {
         self.0.as_ref().lock().scale_factor()
+    }
+
+    fn settles_frame(&self) -> bool {
+        let view = self.0.as_ref().lock().native_view.as_ptr() as usize;
+        SETTLING_VIEW.get() == view
     }
 
     fn appearance(&self) -> WindowAppearance {
@@ -3618,14 +3632,21 @@ extern "C" fn window_will_enter_fullscreen(this: &AnyObject, _: Sel, _: *mut Any
     let mut lock = window_state.as_ref().lock();
     lock.fullscreen_restore_bounds = lock.bounds();
     lock.is_exiting_fullscreen = false;
+    lock.in_fullscreen_transition = true;
     lock.pre_fullscreen_traffic_light_frames = lock.traffic_light_frames;
     lock.restore_traffic_light();
     lock.apply_fullscreen_titlebar_opacity();
 }
 
+extern "C" fn window_did_enter_fullscreen(this: &AnyObject, _: Sel, _: *mut AnyObject) {
+    let window_state = unsafe { get_window_state(this) };
+    window_state.as_ref().lock().in_fullscreen_transition = false;
+}
+
 extern "C" fn window_did_fail_to_enter_fullscreen(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
+    lock.in_fullscreen_transition = false;
     lock.restore_windowed_titlebar_transparency();
     lock.traffic_light_frames = lock.pre_fullscreen_traffic_light_frames.take();
     lock.move_traffic_light();
@@ -3635,6 +3656,7 @@ extern "C" fn window_will_exit_fullscreen(this: &AnyObject, _: Sel, _: *mut AnyO
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
     lock.is_exiting_fullscreen = true;
+    lock.in_fullscreen_transition = true;
     lock.restore_windowed_titlebar_transparency();
     lock.move_traffic_light();
 }
@@ -3643,6 +3665,7 @@ extern "C" fn window_did_fail_to_exit_fullscreen(this: &AnyObject, _: Sel, _: *m
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
     lock.is_exiting_fullscreen = false;
+    lock.in_fullscreen_transition = false;
     if lock.is_fullscreen() {
         lock.apply_fullscreen_titlebar_opacity();
     }
@@ -3655,6 +3678,7 @@ extern "C" fn window_did_exit_fullscreen(this: &AnyObject, _: Sel, _: *mut AnyOb
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
     lock.is_exiting_fullscreen = false;
+    lock.in_fullscreen_transition = false;
     // Moving the buttons during the transition captures their fullscreen frames.
     // Keep using the native windowed frames when restoring them on the next entry.
     lock.traffic_light_frames = lock.pre_fullscreen_traffic_light_frames.take();
@@ -3924,6 +3948,12 @@ extern "C" fn set_frame_size(this: &AnyObject, _: Sel, size: NSSize) {
     };
 }
 
+thread_local! {
+    /// [PiCell] The view whose `displayLayer:` is drawing a frame that settles before it is
+    /// presented (`PlatformWindow::settles_frame`), 0 otherwise.
+    static SETTLING_VIEW: Cell<usize> = const { Cell::new(0) };
+}
+
 extern "C" fn display_layer(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let signal_at = PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
     let window_state = unsafe { get_window_state(this) };
@@ -3931,12 +3961,25 @@ extern "C" fn display_layer(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     if let Some(mut callback) = lock.request_frame_callback.take() {
         crate::fast::composition::set_presents_with_transaction(&mut lock, true);
         lock.stop_display_link();
+        // [PiCell] The frame AppKit shows with a resize it made: a full-screen transition
+        // snapshots it and animates the snapshot, a zoom shows it at once. Not while the user
+        // drags an edge (also a live resize, but outside a transition): every step would draw
+        // twice or three times, and the step after shows the settled layout anyway.
+        let in_live_resize: Bool = unsafe { msg_send![this, inLiveResize] };
+        let settles = lock.in_fullscreen_transition || !in_live_resize.as_bool();
         drop(lock);
+        let settling = if settles {
+            this as *const AnyObject as usize
+        } else {
+            0
+        };
+        let outer = SETTLING_VIEW.replace(settling);
         callback(RequestFrameOptions {
             signal_at,
             signal_source: FrameRequestSource::NativeCallback,
             ..Default::default()
         });
+        SETTLING_VIEW.set(outer);
 
         let mut lock = window_state.lock();
         lock.request_frame_callback = Some(callback);

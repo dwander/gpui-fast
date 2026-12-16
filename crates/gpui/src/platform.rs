@@ -1262,6 +1262,13 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         self.set_bounds(bounds);
         false
     }
+    /// [PiCell] Whether the frame being drawn now is the one the platform shows with a change it
+    /// makes to the window — on macOS the frame AppKit asks for right after resizing the window,
+    /// which a full-screen transition snapshots and animates as is. Such a frame is drawn until
+    /// the layout it measures settles before it is presented (`fast::synced_bounds::draw`).
+    fn settles_frame(&self) -> bool {
+        false
+    }
     fn scale_factor(&self) -> f32;
     fn appearance(&self) -> WindowAppearance;
     fn display(&self) -> Option<Rc<dyn PlatformDisplay>>;
