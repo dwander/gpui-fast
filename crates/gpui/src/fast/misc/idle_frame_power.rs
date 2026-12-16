@@ -4,6 +4,9 @@
 //! asks the system for the thermal state and power mode on each one. Only a
 //! frame with demand is paced by them, so an idle tick skips both queries.
 
+// [PiCell] Only `count_query` uses it, which builds with test support only: unconditional, the
+// import warns in every other build (an app build of gpui has no test support).
+#[cfg(any(test, feature = "test-support"))]
 use std::cell::Cell;
 
 use anyhow::Context as _;
