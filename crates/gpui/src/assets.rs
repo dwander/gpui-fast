@@ -69,7 +69,13 @@ struct FloatFrame {
 
 impl PartialEq for RenderImage {
     fn eq(&self, other: &Self) -> bool {
-        self.id == other.id
+        let Self {
+            id,
+            scale_factor: _,
+            data: _,
+            float: _,
+        } = self;
+        *id == other.id
     }
 }
 
