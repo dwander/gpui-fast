@@ -48,30 +48,32 @@ pub(crate) struct DirectXAtlas {
 }
 
 pub(crate) struct DirectXAtlasTextures {
-    device: ID3D11Device,
-    device_context: ID3D11DeviceContext,
+    pub(crate) device: ID3D11Device,
+    pub(crate) device_context: ID3D11DeviceContext,
     monochrome_textures: AtlasTextureList<DirectXAtlasTexture>,
-    polychrome_textures: AtlasTextureList<DirectXAtlasTexture>,
+    pub(crate) polychrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     subpixel_textures: AtlasTextureList<DirectXAtlasTexture>,
     /// HDR 이미지용 RGBA16F 텍스처 (`AtlasTextureKind::PolychromeHdr`). 8비트 아틀라스와 섞이지 않게
     /// 따로 둔다. Windows 렌더타깃은 아직 8비트라 값이 1.0 에서 잘려 SDR 로 보인다 — 업로드·표시는 된다.
     polychrome_hdr_textures: AtlasTextureList<DirectXAtlasTexture>,
     pub(crate) fast_opaque_tiles: crate::fast::opaque_tiles::OpaqueTiles,
     pub(crate) fast_partial_uploads: crate::fast::partial::Uploads,
+    pub(crate) fast_pool: crate::fast::atlas_pool::AtlasPool,
 }
 
-struct DirectXAtlasTexture {
-    id: AtlasTextureId,
+pub(crate) struct DirectXAtlasTexture {
+    pub(crate) id: AtlasTextureId,
     dedicated: bool,
     is_image: bool,
-    byte_size: usize,
-    bytes_per_pixel: u32,
-    allocator: AtlasAllocator,
-    texture: ID3D11Texture2D,
-    view: [Option<ID3D11ShaderResourceView>; 1],
+    pub(crate) byte_size: usize,
+    pub(crate) bytes_per_pixel: u32,
+    pub(crate) allocator: AtlasAllocator,
+    pub(crate) texture: ID3D11Texture2D,
+    pub(crate) view: [Option<ID3D11ShaderResourceView>; 1],
     live_atlas_keys: u32,
     /// 전용 밉맵 텍스처인지 — true 면 업로드 후 `GenerateMips` 를 호출하고, 다른 타일을 이 텍스처에
     /// 패킹하지 않는다(밉맵은 아틀라스 타일 경계에서 이웃 픽셀과 번지므로 이미지 1장을 전용으로 담는다).
+    /// 페이지 풀에 넣지 않는다(`atlas_pool::acquire_texture`).
     mipmapped: bool,
 }
 
@@ -86,6 +88,7 @@ impl DirectXAtlas {
             polychrome_hdr_textures: Default::default(),
             fast_opaque_tiles: Default::default(),
             fast_partial_uploads: Default::default(),
+            fast_pool: Default::default(),
         });
         let glyphs_invalidated = state.glyphs_invalidated_flag();
         DirectXAtlas {
@@ -126,6 +129,7 @@ impl DirectXAtlas {
             textures.subpixel_textures = AtlasTextureList::default();
             crate::fast::opaque_tiles::OpaqueTiles::clear(&mut textures.fast_opaque_tiles);
             crate::fast::partial::Uploads::clear(&mut textures.fast_partial_uploads);
+            crate::fast::atlas_pool::AtlasPool::clear(&mut textures.fast_pool);
         });
     }
 }
@@ -166,6 +170,7 @@ impl AtlasBackend for DirectXAtlasTextures {
         size: Size<DevicePixels>,
         bytes: &[u8],
     ) -> anyhow::Result<AtlasTile> {
+        crate::fast::atlas_pool::validate_upload(kind, size, bytes)?;
         // 큰 이미지는 전용 밉맵 텍스처로 — 화면에서 축소해 그릴 때 GPU 트라이리니어가 밉 레벨을
         // 골라 모아레 없이 실시간 렌더한다. 썸네일/글리프 등 작은 타일은 기존대로 패킹된다.
         // (`is_image` = `AtlasKey::Image` — 상류가 v0.1.22 에서 넘기기 시작했다. HDR 이미지는
@@ -179,8 +184,9 @@ impl AtlasBackend for DirectXAtlasTextures {
         let texture = self
             .texture(tile.texture_id)
             .ok_or_else(|| anyhow::anyhow!("allocated tile refers to a missing texture"))?;
-        texture.upload(&self.device_context, tile.bounds, bytes);
+        crate::fast::atlas_pool::upload(self, texture, tile.bounds, bytes);
         // 밉 0(원본) 업로드 후 나머지 밉 레벨을 GPU 로 채운다(전용 텍스처당 1회, 프레임당 아님).
+        // 스테이징 업로드도 밉 0 에 복사하고, 같은 즉시 컨텍스트라 순서가 지켜진다.
         if texture.mipmapped {
             texture.generate_mips(&self.device_context);
         }
@@ -214,6 +220,10 @@ impl AtlasBackend for DirectXAtlasTextures {
             texture.decrement_ref_count();
             if texture.is_unreferenced() {
                 textures.free_list.push(texture.id.index as usize);
+                // [PiCell] 밉 체인은 풀에 넣지 않는다 — `atlas_pool::acquire_texture` 참고.
+                if !texture.mipmapped {
+                    crate::fast::atlas_pool::AtlasPool::recycle(&mut self.fast_pool, texture);
+                }
             } else {
                 *texture_slot = Some(texture);
             }
@@ -330,15 +340,8 @@ impl DirectXAtlasTextures {
             CPUAccessFlags: 0,
             MiscFlags: misc_flags,
         };
-        let mut texture: Option<ID3D11Texture2D> = None;
-        unsafe {
-            // This only returns None if the device is lost, which we will recreate later.
-            // So it's ok to return None here.
-            self.device
-                .CreateTexture2D(&texture_desc, None, Some(&mut texture))
-                .ok()?;
-        }
-        let texture = texture.unwrap();
+        let (size, texture, view) =
+            crate::fast::atlas_pool::acquire_texture(self, kind, size, &texture_desc)?;
 
         let texture_list = match kind {
             AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
@@ -347,13 +350,6 @@ impl DirectXAtlasTextures {
             AtlasTextureKind::PolychromeHdr => &mut self.polychrome_hdr_textures,
         };
         let index = texture_list.free_list.pop();
-        let view = unsafe {
-            let mut view = None;
-            self.device
-                .CreateShaderResourceView(&texture, None, Some(&mut view))
-                .ok()?;
-            [view]
-        };
         let byte_size = (size.width.0 as usize)
             .saturating_mul(size.height.0 as usize)
             .saturating_mul(bytes_per_pixel as usize);
@@ -381,7 +377,7 @@ impl DirectXAtlasTextures {
         }
     }
 
-    fn texture(&self, id: AtlasTextureId) -> Option<&DirectXAtlasTexture> {
+    pub(crate) fn texture(&self, id: AtlasTextureId) -> Option<&DirectXAtlasTexture> {
         let textures = match id.kind {
             AtlasTextureKind::Monochrome => &self.monochrome_textures,
             AtlasTextureKind::Polychrome => &self.polychrome_textures,
@@ -411,7 +407,7 @@ impl DirectXAtlasTexture {
         Some(tile)
     }
 
-    fn upload(
+    pub(crate) fn upload(
         &self,
         device_context: &ID3D11DeviceContext,
         bounds: Bounds<DevicePixels>,
@@ -422,9 +418,9 @@ impl DirectXAtlasTexture {
         // over-read past the end of the source buffer (potentially by multiple megabytes), so bail
         // out instead. This is a first-insert path rather than a per-frame one, so the check is
         // effectively free.
-        let row_bytes = bounds.size.width.to_bytes(self.bytes_per_pixel as u8) as usize;
-        let expected = row_bytes * bounds.size.height.0.max(0) as usize;
-        if bytes.len() < expected {
+        if let Err(expected) =
+            crate::fast::atlas_pool::check_length(bounds.size, self.bytes_per_pixel, bytes)
+        {
             log::error!(
                 "DirectXAtlasTexture::upload: source slice is {} bytes but the {}x{} region \
                  requires {} bytes; skipping upload to avoid a driver over-read",
@@ -561,5 +557,45 @@ mod tests {
         atlas.remove(&wide_key);
         assert!(atlas.get_texture_view(wide_tile.texture_id).is_none());
         assert!(atlas.get_texture_view(small_tile.texture_id).is_some());
+    }
+
+    /// [PiCell] A large image's mip chain never goes to the page pool, and an image that needs
+    /// one never takes a pooled page: a packed page reusing it would sample stale mips, and a
+    /// page made without the chain cannot generate one.
+    #[test]
+    fn test_mip_chains_skip_the_page_pool() {
+        let atlas = create_atlas();
+        let mipmapped = |tile: &AtlasTile| {
+            let lock = atlas.state.lock();
+            lock.backend
+                .texture(tile.texture_id)
+                .expect("tile texture")
+                .mipmapped
+        };
+        let pooled_pages = || atlas.state.lock().backend.fast_pool.retained_bytes().0;
+        let photo = Size {
+            width: DevicePixels(1600),
+            height: DevicePixels(1200),
+        };
+        let glyph_sized = Size {
+            width: DevicePixels(32),
+            height: DevicePixels(32),
+        };
+
+        assert!(mipmapped(&insert_tile(&atlas, make_image_key(1), photo)));
+        atlas.remove(&make_image_key(1));
+        assert_eq!(pooled_pages(), 0);
+
+        // A packed page goes to the pool, and the next photo does not take it.
+        assert!(!mipmapped(&insert_tile(
+            &atlas,
+            make_image_key(2),
+            glyph_sized
+        )));
+        atlas.remove(&make_image_key(2));
+        let pooled = pooled_pages();
+        assert!(pooled > 0);
+        assert!(mipmapped(&insert_tile(&atlas, make_image_key(3), photo)));
+        assert_eq!(pooled_pages(), pooled);
     }
 }
