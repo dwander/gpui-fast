@@ -558,14 +558,20 @@ pub(crate) fn signatures(
             out.push(s);
             continue;
         }
+        // [PiCell] Our sampling flags and rotation (`pixelated`, `transformation`) are part of
+        // how it looks, and a rotated image reaches where its matrix takes it, as a glyph does.
+        let t = &p.transformation;
         let key = Key::new(6)
             .size(&p.bounds)
             .tile(&p.tile)
             .u((p.grayscale == true.into()) as u64)
             .f(p.opacity)
             .corners(&p.corner_radii)
+            .u(p.pixelated as u64)
+            .transformation(t, &p.bounds)
             .done();
         let mut s = sig(key, p.order, &p.bounds, &p.content_mask, 1.0);
+        s.reach = transformed(&p.bounds, t).grown(1.0).and(&s.mask);
         s.fresh = fresh(&p.tile);
         out.push(s);
     }
@@ -1525,6 +1531,63 @@ mod tests {
                 .collect()
         };
         assert_eq!(plan(&rows(0.0), &rows(-48.0), VIEW), None);
+    }
+
+    /// [PiCell] An image's rotation (crop straighten) and sampling flags (`pixelated`) are how it
+    /// looks: a frame that only turns it or switches its sampling changes it, and a rotated one
+    /// reaches wherever its matrix takes its bounds.
+    #[test]
+    fn an_image_turned_or_pixelated_is_changed() {
+        use gpui::{
+            AtlasTextureId, AtlasTextureKind, AtlasTile, Bounds, ContentMask, Corners,
+            DevicePixels, PolychromeSprite, ScaledPixels, Scene, TileId, TransformationMatrix,
+            point, radians, size,
+        };
+        let sig_of = |pixelated: u32, transformation: TransformationMatrix| -> Sig {
+            let bounds = Bounds {
+                origin: point(ScaledPixels(200.0), ScaledPixels(150.0)),
+                size: size(ScaledPixels(400.0), ScaledPixels(300.0)),
+            };
+            let mut scene = Scene::default();
+            scene.insert_primitive(PolychromeSprite {
+                order: 0,
+                pixelated,
+                tile: AtlasTile {
+                    texture_id: AtlasTextureId {
+                        index: 0,
+                        kind: AtlasTextureKind::Polychrome,
+                    },
+                    tile_id: TileId(0),
+                    padding: 0,
+                    bounds: Bounds {
+                        origin: point(DevicePixels(0), DevicePixels(0)),
+                        size: size(DevicePixels(400), DevicePixels(300)),
+                    },
+                },
+                grayscale: false.into(),
+                opacity: 1.0,
+                bounds,
+                content_mask: ContentMask {
+                    bounds: Bounds {
+                        origin: point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                        size: size(ScaledPixels(1000.0), ScaledPixels(800.0)),
+                    },
+                },
+                corner_radii: Corners::default(),
+                transformation,
+            });
+            scene.finish();
+            let sigs = super::signatures(&scene, &Default::default(), &|_| false)
+                .expect("a scene without layers compares");
+            assert_eq!(sigs.len(), 1);
+            sigs[0]
+        };
+        let unit = TransformationMatrix::unit();
+        let plain = sig_of(0, unit);
+        assert_ne!(sig_of(PolychromeSprite::PIXELATED, unit).key, plain.key);
+        let turned = sig_of(0, unit.rotate(radians(0.1)));
+        assert_ne!(turned.key, plain.key);
+        assert!(!turned.reach.within(&plain.reach));
     }
 
     #[test]

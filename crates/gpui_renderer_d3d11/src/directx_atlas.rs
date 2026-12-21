@@ -179,7 +179,8 @@ impl AtlasBackend for DirectXAtlasTextures {
         // PolychromeHdr 라 밉맵 대상이 아니다.)
         let mipmapped = is_image
             && matches!(kind, AtlasTextureKind::Polychrome)
-            && size.width.0.max(size.height.0) >= MIPMAP_MIN_DIMENSION;
+            && size.width.0.max(size.height.0) >= MIPMAP_MIN_DIMENSION
+            && polychrome_mips_supported(&self.device);
         let tile = self
             .allocate(size, kind, is_image, mipmapped)
             .ok_or_else(|| anyhow::anyhow!("failed to allocate"))?;
@@ -469,6 +470,17 @@ impl DirectXAtlasTexture {
     fn is_unreferenced(&mut self) -> bool {
         self.live_atlas_keys == 0
     }
+}
+
+/// [PiCell] 장치가 컬러 아틀라스 형식(BGRA8)의 밉을 만들 수 있는지 — `GenerateMips` 는 그 형식의
+/// `MIP_AUTOGEN` 지원이 있어야 하고, 기능 수준 10.x 장치에선 선택 사항이다. 못 만들면 밉 체인 텍스처
+/// 생성이 실패해 사진이 아예 안 그려지므로, 그때는 밉 없는 보통 텍스처로 그린다(축소 모아레만 남는다).
+/// 큰 사진을 처음 올릴 때만 묻는다.
+fn polychrome_mips_supported(device: &ID3D11Device) -> bool {
+    use windows::Win32::Graphics::Direct3D11::D3D11_FORMAT_SUPPORT_MIP_AUTOGEN;
+    // SAFETY: a query on a live device.
+    unsafe { device.CheckFormatSupport(DXGI_FORMAT_B8G8R8A8_UNORM) }
+        .is_ok_and(|support| support & D3D11_FORMAT_SUPPORT_MIP_AUTOGEN.0 as u32 != 0)
 }
 
 fn device_size_to_etagere(size: Size<DevicePixels>) -> etagere::Size {

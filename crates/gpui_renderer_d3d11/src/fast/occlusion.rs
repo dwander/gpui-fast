@@ -181,7 +181,15 @@ pub(crate) fn is_occluder(quad: &Quad) -> bool {
 /// Whether `sprite` covers its rectangle as its pixels do: drawn at full
 /// opacity with square corners.
 fn is_image_occluder(sprite: &PolychromeSprite) -> bool {
-    sprite.opacity >= 1.0 && square(&sprite.corner_radii)
+    sprite.opacity >= 1.0 && square(&sprite.corner_radii) && untransformed(&sprite.transformation)
+}
+
+/// [PiCell] Whether an image is drawn over its bounds. PiCell rotates images too
+/// (`PolychromeSprite::transformation`, crop straighten): a rotated one leaves its bounds' corners
+/// uncovered and reaches past them, so it neither occludes nor is hidden, as a transformed glyph.
+fn untransformed(t: &gpui::TransformationMatrix) -> bool {
+    let unit = gpui::TransformationMatrix::unit();
+    t.rotation_scale == unit.rotation_scale && t.translation == unit.translation
 }
 
 /// `bounds` within `mask`, its own edges (not the mask's) moved in by
@@ -314,10 +322,12 @@ impl Occlusion {
     }
 
     pub(crate) fn hides_sprite(&self, sprite: &gpui::PolychromeSprite) -> bool {
-        self.hides(
-            sprite.order,
-            &Rect::reached(&sprite.bounds, &sprite.content_mask),
-        )
+        // [PiCell] `untransformed`.
+        untransformed(&sprite.transformation)
+            && self.hides(
+                sprite.order,
+                &Rect::reached(&sprite.bounds, &sprite.content_mask),
+            )
     }
 }
 
@@ -345,8 +355,9 @@ pub(crate) fn visible_runs(
 #[cfg(test)]
 mod tests {
     use gpui::{
-        Bounds, ContentMask, Corners, Edges, Quad, ScaledPixels, hsla, point, size,
-        solid_background,
+        AtlasTextureId, AtlasTextureKind, AtlasTile, Bounds, ContentMask, Corners, DevicePixels,
+        Edges, PolychromeSprite, Quad, ScaledPixels, TileId, TransformationMatrix, hsla, point,
+        radians, size, solid_background,
     };
 
     use super::{Occlusion, visible_runs};
@@ -464,5 +475,54 @@ mod tests {
     fn small_covers_are_not_kept() {
         let tiny = quad(5, 0.0, 0.0, 10.0, 10.0, 1.0);
         assert!(Occlusion::of_quads(&[tiny]).is_empty());
+    }
+
+    fn image(order: u32, x: f32, y: f32, w: f32, h: f32) -> PolychromeSprite {
+        PolychromeSprite {
+            order,
+            pixelated: 0,
+            tile: AtlasTile {
+                texture_id: AtlasTextureId {
+                    index: 0,
+                    kind: AtlasTextureKind::Polychrome,
+                },
+                tile_id: TileId(0),
+                padding: 0,
+                bounds: Bounds {
+                    origin: point(DevicePixels(0), DevicePixels(0)),
+                    size: size(DevicePixels(w as i32), DevicePixels(h as i32)),
+                },
+            },
+            grayscale: false.into(),
+            opacity: 1.0,
+            bounds: Bounds {
+                origin: point(ScaledPixels(x), ScaledPixels(y)),
+                size: size(ScaledPixels(w), ScaledPixels(h)),
+            },
+            content_mask: quad(0, 0.0, 0.0, 0.0, 0.0, 1.0).content_mask,
+            corner_radii: Corners::default(),
+            transformation: TransformationMatrix::unit(),
+        }
+    }
+
+    /// [PiCell] A rotated image (crop straighten) leaves its bounds' corners uncovered and
+    /// reaches past them: it neither hides what lies under its bounds nor is hidden by what
+    /// covers them.
+    #[test]
+    fn a_rotated_image_neither_occludes_nor_is_hidden() {
+        let rotated = TransformationMatrix::unit().rotate(radians(0.1));
+        let opaque = |_: &PolychromeSprite| true;
+
+        let under = quad(1, 120.0, 120.0, 40.0, 40.0, 1.0);
+        let mut photo = image(2, 100.0, 100.0, 400.0, 300.0);
+        assert!(Occlusion::collect(&[under], &[photo], opaque).hides_quad(&under));
+        photo.transformation = rotated;
+        assert!(!Occlusion::collect(&[under], &[photo], opaque).hides_quad(&under));
+
+        let cover = quad(3, 100.0, 100.0, 400.0, 300.0, 1.0);
+        let mut photo = image(2, 100.0, 100.0, 400.0, 300.0);
+        assert!(Occlusion::of_quads(&[cover]).hides_sprite(&photo));
+        photo.transformation = rotated;
+        assert!(!Occlusion::of_quads(&[cover]).hides_sprite(&photo));
     }
 }
