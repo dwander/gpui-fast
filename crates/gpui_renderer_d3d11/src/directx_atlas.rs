@@ -127,6 +127,8 @@ impl DirectXAtlas {
             textures.monochrome_textures = AtlasTextureList::default();
             textures.polychrome_textures = AtlasTextureList::default();
             textures.subpixel_textures = AtlasTextureList::default();
+            // [PiCell] HDR 페이지도 옛 장치 것이다 — 남겨 두면 다음 HDR 이미지를 옛 장치 텍스처에 올린다.
+            textures.polychrome_hdr_textures = AtlasTextureList::default();
             crate::fast::opaque_tiles::OpaqueTiles::clear(&mut textures.fast_opaque_tiles);
             crate::fast::partial::Uploads::clear(&mut textures.fast_partial_uploads);
             crate::fast::atlas_pool::AtlasPool::clear(&mut textures.fast_pool);
@@ -597,5 +599,60 @@ mod tests {
         assert!(pooled > 0);
         assert!(mipmapped(&insert_tile(&atlas, make_image_key(3), photo)));
         assert_eq!(pooled_pages(), pooled);
+    }
+
+    /// [PiCell] A lost device takes the HDR pages with it, as it does the 8-bit ones: an HDR
+    /// image inserted afterwards gets a texture made on the new device, not a page of the old one.
+    #[test]
+    fn test_device_lost_drops_hdr_pages() {
+        let atlas = create_atlas();
+        let size = Size {
+            width: DevicePixels(64),
+            height: DevicePixels(64),
+        };
+        let insert_hdr = |image_id| {
+            let key = AtlasKey::Image(RenderImageParams {
+                image_id: ImageId(image_id),
+                frame_index: 0,
+                hdr: true,
+            });
+            atlas
+                .get_or_insert_with(key, &mut || {
+                    // RGBA16F
+                    let byte_count = (size.width.0 as usize) * (size.height.0 as usize) * 8;
+                    Ok(Some((size, Cow::Owned(vec![0u8; byte_count]))))
+                })
+                .expect("allocation should succeed")
+                .expect("callback returns Some")
+        };
+        let before = insert_hdr(1);
+        assert!(matches!(
+            before.texture_id.kind,
+            AtlasTextureKind::PolychromeHdr
+        ));
+
+        // Another atlas's device stands in for the one the driver hands back after a reset.
+        let (device, device_context) = {
+            let other = create_atlas();
+            let lock = other.state.lock();
+            (
+                lock.backend.device.clone(),
+                lock.backend.device_context.clone(),
+            )
+        };
+        atlas.handle_device_lost(&device, &device_context);
+        assert!(atlas.get_texture_view(before.texture_id).is_none());
+
+        let after = insert_hdr(1);
+        let lock = atlas.state.lock();
+        let texture = &lock
+            .backend
+            .texture(after.texture_id)
+            .expect("tile texture")
+            .texture;
+        assert_eq!(
+            unsafe { texture.GetDevice() }.expect("texture device"),
+            device
+        );
     }
 }
