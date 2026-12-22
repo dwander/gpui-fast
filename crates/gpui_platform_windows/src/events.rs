@@ -1196,7 +1196,8 @@ impl WindowsWindowInner {
 
         // With a custom title bar, ask the system theme where the resize border is
         // over the top of the window, so it matches windows with a system title bar.
-        let edge = self.hit_test_caption_resize(handle, lparam);
+        // [PiCell] 테마 대신 테두리 두께로 — Windows 10 에서 위쪽 띠가 사라졌다(`picell_caption_band`).
+        let edge = crate::picell_caption_band::hit_test(self, handle, lparam);
         let is_button =
             drag_area.is_some_and(|hit| matches!(hit as u32, HTCLOSE | HTMINBUTTON | HTMAXBUTTON));
         match edge {
@@ -1211,6 +1212,10 @@ impl WindowsWindowInner {
         None
     }
 
+    #[expect(
+        dead_code,
+        reason = "[PiCell] 위쪽 띠는 picell_caption_band 가 정한다 — 상류 병합 충돌을 줄이려 지우지 않는다"
+    )]
     fn hit_test_caption_resize(&self, handle: HWND, lparam: LPARAM) -> Option<u32> {
         let mut window = RECT::default();
         unsafe { GetWindowRect(handle, &mut window) }.log_err()?;

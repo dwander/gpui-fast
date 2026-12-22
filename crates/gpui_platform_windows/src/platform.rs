@@ -528,7 +528,8 @@ impl WindowsPlatform {
                             .or_else(crate::fast::teardown::ignore_closed_window)
                             .log_err();
                         }
-                        if !presentable {
+                        // [PiCell] 가려진(cloak) 창도 보이고 최소화가 아니면 프레임을 준다 — `picell_frame_gate`.
+                        if !crate::picell_frame_gate::receives_frames(hwnd.as_raw(), presentable) {
                             // A hidden, minimized or cloaked window gets no
                             // frames until it can be seen, as `WindowVisibility::Hidden`
                             // promises, so don't latch a signal or invalidate it.

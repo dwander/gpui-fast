@@ -423,6 +423,8 @@ impl WindowsWindowInner {
         unsafe {
             let _ = ShowWindow(self.hwnd, show);
         }
+        // [PiCell] 그새 미뤄진 프레임 요청이 있어도 보이게 된 지금 깨운다 — `picell_frame_gate`.
+        crate::picell_frame_gate::after_initial_show(self);
     }
 
     pub(crate) fn system_settings(&self) -> &WindowsSystemSettings {

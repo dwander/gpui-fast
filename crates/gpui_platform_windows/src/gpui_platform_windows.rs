@@ -10,6 +10,8 @@ mod display;
 mod events;
 mod fast;
 mod graphics;
+mod picell_caption_band;
+mod picell_frame_gate;
 mod picell_synced_bounds;
 mod keyboard;
 mod platform;
