@@ -420,6 +420,8 @@ impl WindowsWindowInner {
             });
             self.state.callbacks.request_frame.set(Some(request_frame));
         }
+        // [PiCell] 바로가기가 넘긴 "기본 창" 이 최대화로 만든 창을 풀지 않게 — `picell_startup_show`.
+        crate::picell_startup_show::before_initial_show(self.hwnd);
         unsafe {
             let _ = ShowWindow(self.hwnd, show);
         }
