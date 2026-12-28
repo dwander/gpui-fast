@@ -1085,7 +1085,6 @@ fn aligned_origin_x(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::underline_y_offset;
     use crate::{
         AppContext as _, Context, FontId, GlyphId, IntoElement, Render, ShapedGlyph, ShapedGlyphs,
         ShapedRun, Styled, TestAppContext, TextRun, Underline, canvas, font, hsla,
@@ -1508,7 +1507,7 @@ mod tests {
                         false,
                         window,
                     );
-                    let y = origin.y + underline_y_offset(line_height, line.ascent, line.descent);
+                    let y = origin.y + trimmed_underline_y(&line.layout, line_height, cx.text_system());
                     let wrapped = wrap(line);
                     let expected = if spans_wrap {
                         vec![

@@ -409,6 +409,8 @@ mod tests {
             scene.quads.push(Quad {
                 order: *order,
                 border_style: Default::default(),
+                border_dashed_length: 0.,
+                border_dashed_gap: 0.,
                 bounds: *bounds,
                 content_mask: ContentMask { bounds: *mask },
                 background: *background,
@@ -510,7 +512,8 @@ mod tests {
     fn resizing_sees_images_and_scroll_layers() {
         let sprite = |order, texture_id| PolychromeSprite {
             order,
-            pad: 0,
+            pixelated: 0,
+            transformation: gpui::TransformationMatrix::unit(),
             tile: AtlasTile {
                 texture_id,
                 tile_id: gpui::layer_tile_id(gpui::TileCoord { x: 0, y: 0 }),

@@ -1038,6 +1038,7 @@ mod tests {
                     let key = AtlasKey::Image(RenderImageParams {
                         image_id: ImageId(1),
                         frame_index: 0,
+                        hdr: false,
                     });
                     let pixels = vec![0; 600 * 600 * 4];
                     let extent = size(DevicePixels(600), DevicePixels(600));
