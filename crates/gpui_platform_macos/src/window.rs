@@ -3322,9 +3322,12 @@ extern "C" fn handle_key_event(
                     && !key_down_event.keystroke.modifiers.control
                     && !key_down_event.keystroke.modifiers.function
                     && !key_down_event.keystroke.modifiers.platform
-                    && !crate::fast::ime_key::navigation_key_skips_ime(
-                        &key_down_event.keystroke,
-                    ))
+                    // [PiCell] 입력칸이 있으면 IME 를 건너뛰지 않는다 — 한글 IME 는 marked text 없이 조합한다
+                    // (`fast::ime_key` 에 자세히).
+                    && (with_input_handler(this, |_| ()).is_some()
+                        || !crate::fast::ime_key::navigation_key_skips_ime(
+                            &key_down_event.keystroke,
+                        )))
             {
                 {
                     let mut lock = window_state.as_ref().lock();

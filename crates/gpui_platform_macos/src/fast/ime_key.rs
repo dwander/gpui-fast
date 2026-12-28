@@ -12,6 +12,11 @@
 //! which needs it to cancel a composition. Whether an IME is *selected* says
 //! nothing about whether it is *composing*: Sogou and Wubi stay selected while
 //! idle, so this must key off the marked text, not the input source.
+//!
+//! [PiCell] 단, 글자를 받는 입력칸이 있으면 marked text 가 없어도 건너뛰지 않는다. 애플 한글 IME 는 marked text 대신
+//! `insertText:replacementRange:` 로 글자를 바꿔 넣으며 조합해, 여기서 방향키를 빼돌리면 IME 가 조합이 끝난 줄 모른다 —
+//! `사진` 뒤 ← 를 누르고 `사` 를 치면 남은 `진` 이 앞 글자를 덮어 `진사진` 이 됐다(맥 실측). 사진 넘기기처럼 입력칸이
+//! 없는 자리는 그대로 건너뛴다.
 
 use gpui::Keystroke;
 
