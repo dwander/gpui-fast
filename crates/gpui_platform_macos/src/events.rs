@@ -27,8 +27,12 @@ use objc2_app_kit::{
 };
 use std::{
     borrow::Cow,
+    collections::BTreeMap,
     ffi::c_void,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        PoisonError, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 pub(crate) const ESCAPE_KEY: u16 = 0x1b;
@@ -54,9 +58,12 @@ const DELETE_KEY_EQUIVALENT: u32 = 0x7f;
 // 뿐이라 [`keypad_key`] 가 여기서 가른다.
 const KEYPAD_DECIMAL: u16 = 0x41;
 const KEYPAD_MULTIPLY: u16 = 0x43;
+const KEYPAD_PLUS: u16 = 0x45;
 /// PC 배열 키패드의 NumLock 자리 (애플 키보드에는 `clear` 로 각인돼 있다).
 const KEYPAD_CLEAR: u16 = 0x47;
+const KEYPAD_DIVIDE: u16 = 0x4b;
 const KEYPAD_ENTER: u16 = 0x4c;
+const KEYPAD_MINUS: u16 = 0x4e;
 const KEYPAD_0: u16 = 0x52;
 const KEYPAD_1: u16 = 0x53;
 const KEYPAD_2: u16 = 0x54;
@@ -86,38 +93,64 @@ pub fn keypad_nav_mode() -> bool {
     KEYPAD_NAV_MODE.load(Ordering::Relaxed)
 }
 
-/// 키패드 키의 이름. 키패드가 아니거나 번역할 게 없으면 `None` (기존 경로로 넘어간다).
+/// 모드가 켜져 있는 동안 키패드 키를 대신할 키 — 키패드 키 이름([`keypad_key`]) → 키 입력. 배치는 앱이 정한다.
+static KEYPAD_NAV_KEYS: RwLock<BTreeMap<String, Keystroke>> = RwLock::new(BTreeMap::new());
+
+/// 키패드 내비게이션 모드의 배치를 통째로 바꾼다. 여기 없는 키는 숫자·Enter 면 `kp_*` 이름 그대로, 기호(`+ - /`)면
+/// 평소의 문자로 들어온다.
+pub fn set_keypad_nav_keys(keys: impl IntoIterator<Item = (String, Keystroke)>) {
+    *KEYPAD_NAV_KEYS
+        .write()
+        .unwrap_or_else(PoisonError::into_inner) = keys.into_iter().collect();
+}
+
+/// 키패드 키의 이름. 키패드가 아니면 `None`.
+fn keypad_key(code: CGKeyCode) -> Option<&'static str> {
+    Some(match code {
+        KEYPAD_CLEAR => "kp_clear",
+        KEYPAD_MULTIPLY => "kp_multiply",
+        KEYPAD_DIVIDE => "kp_divide",
+        KEYPAD_MINUS => "kp_minus",
+        KEYPAD_PLUS => "kp_plus",
+        KEYPAD_ENTER => "kp_enter",
+        KEYPAD_DECIMAL => "kp_decimal",
+        KEYPAD_0 => "kp_0",
+        KEYPAD_1 => "kp_1",
+        KEYPAD_2 => "kp_2",
+        KEYPAD_3 => "kp_3",
+        KEYPAD_4 => "kp_4",
+        KEYPAD_5 => "kp_5",
+        KEYPAD_6 => "kp_6",
+        KEYPAD_7 => "kp_7",
+        KEYPAD_8 => "kp_8",
+        KEYPAD_9 => "kp_9",
+        _ => return None,
+    })
+}
+
+/// 키패드 키가 대신 들어올 키. 바꿀 게 없으면 `None` (기존 경로로 넘어간다).
 ///
-/// `kp_clear` · `kp_multiply` 는 **모드와 무관하게 항상** 갈라 낸다 — 모드를 켜는 키 자체라
-/// 꺼져 있을 때도 구분되지 않으면 켤 방법이 없다. 나머지는 모드가 켜져 있을 때만 번역해서
-/// 꺼진 상태의 동작을 예전 그대로 남긴다 (키패드 `+ - /` 는 어느 모드에서도 건드리지 않는다 —
-/// 문자 그대로 들어가는 게 맞는 키들이다).
-///
-/// 0 · 5 · . 는 NumLock 을 꺼도 방향키가 되지 않는 자리라 `kp_*` 이름 그대로 내보낸다.
-/// 기본 바인딩이 없어 아무 일도 하지 않고(= 삼켜지고), 원하는 사용자는 직접 할당할 수 있다.
-pub(crate) fn keypad_key(code: CGKeyCode) -> Option<&'static str> {
-    match code {
-        KEYPAD_CLEAR => return Some("kp_clear"),
-        KEYPAD_MULTIPLY => return Some("kp_multiply"),
-        _ => {}
+/// `kp_clear` · `kp_multiply` 는 **모드와 무관하게 항상** 갈라 내고 배치로도 바꾸지 않는다 — 모드를 켜고 끄는 키라
+/// 구분되지 않으면 켜거나 나갈 방법이 없다. 나머지는 모드가 켜져 있을 때만 바꿔 꺼진 상태의 동작을 예전 그대로 남긴다.
+fn keypad_keystroke(code: CGKeyCode) -> Option<Keystroke> {
+    let name = keypad_key(code)?;
+    let plain = || Keystroke {
+        key: name.to_string(),
+        ..Keystroke::default()
+    };
+    if matches!(code, KEYPAD_CLEAR | KEYPAD_MULTIPLY) {
+        return Some(plain());
     }
     if !keypad_nav_mode() {
         return None;
     }
-    Some(match code {
-        KEYPAD_8 => "up",
-        KEYPAD_2 => "down",
-        KEYPAD_4 => "left",
-        KEYPAD_6 => "right",
-        KEYPAD_7 => "home",
-        KEYPAD_1 => "end",
-        KEYPAD_9 => "pageup",
-        KEYPAD_3 => "pagedown",
-        KEYPAD_ENTER => "kp_enter",
-        KEYPAD_0 => "kp_0",
-        KEYPAD_5 => "kp_5",
-        KEYPAD_DECIMAL => "kp_decimal",
-        _ => return None,
+    let mapped = KEYPAD_NAV_KEYS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(name)
+        .cloned();
+    mapped.or_else(|| {
+        (!matches!(code, KEYPAD_DIVIDE | KEYPAD_MINUS | KEYPAD_PLUS)).then(plain)
     })
 }
 
@@ -423,7 +456,7 @@ pub(crate) unsafe fn platform_input_from_native(
     }
 }
 
-/// 이 키다운을 [`keypad_key`] 가 다른 이름으로 바꿔 내보내는가.
+/// 이 키다운을 [`keypad_keystroke`] 가 다른 이름으로 바꿔 내보내는가.
 ///
 /// `window.rs` 가 **IME 를 먼저 태울지** 정할 때 쓴다. 번역된 키의 원본 NSEvent 는 여전히
 /// "8" · "*" 같은 **인쇄 가능한 문자**를 들고 있어서, 그대로 `NSTextInputContext` 에 넘기면
@@ -431,7 +464,7 @@ pub(crate) unsafe fn platform_input_from_native(
 /// 무사히 지나는 것은 문자가 비인쇄 문자라 `doCommandBySelector:` 로 빠지기 때문인데,
 /// 번역된 키패드는 그 성질을 물려받지 못한다.
 pub(crate) fn is_keypad_event(native_event: &NSEvent) -> bool {
-    keypad_key(native_event.keyCode()).is_some()
+    keypad_keystroke(native_event.keyCode()).is_some()
 }
 
 pub(super) fn parse_keystroke(native_event: &NSEvent) -> Keystroke {
@@ -451,20 +484,21 @@ pub(super) fn parse_keystroke(native_event: &NSEvent) -> Keystroke {
         && first_char
             .is_none_or(|ch| !(NSUpArrowFunctionKey..=NSModeSwitchFunctionKey).contains(&ch));
 
-    // 키패드는 문자로 구분되지 않으므로 keyCode 로 먼저 가른다 ([`keypad_key`]).
+    // 키패드는 문자로 구분되지 않으므로 keyCode 로 먼저 가른다 ([`keypad_keystroke`]).
     // `key_char` 는 비운다 — 방향키로 번역된 키가 텍스트로도 들어가면 안 된다.
     // `function` 도 끈다: 키패드에는 fn 키가 없어 잃을 정보가 없고, Clear 키가
     // NSFunctionKeyMask 를 함께 켜 오면 바인딩이 `fn-kp_clear` 로 어긋난다.
-    if let Some(key) = keypad_key(native_event.keyCode()) {
+    // 수정자는 배치가 정한 것에 실제로 쥔 것을 더한다.
+    if let Some(mapped) = keypad_keystroke(native_event.keyCode()) {
         return Keystroke {
             modifiers: Modifiers {
-                control,
-                alt,
-                shift,
-                platform: command,
-                function: false,
+                control: control || mapped.modifiers.control,
+                alt: alt || mapped.modifiers.alt,
+                shift: shift || mapped.modifiers.shift,
+                platform: command || mapped.modifiers.platform,
+                function: mapped.modifiers.function,
             },
-            key: key.to_string(),
+            key: mapped.key,
             key_char: None,
         };
     }
@@ -683,4 +717,36 @@ fn chars_for_modified_key(code: CGKeyCode, modifiers: u32) -> String {
         let _: () = msg_send![keyboard, release];
     }
     String::from_utf16(&buffer[..buffer_size]).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod keypad_tests {
+    use super::*;
+
+    /// 모드·배치가 프로세스 전역이라 한 테스트에서 차례로 본다.
+    #[test]
+    fn keypad_keys_follow_the_mode_and_the_layout() {
+        let key = |code| keypad_keystroke(code).map(|k| k.key);
+        assert_eq!(key(KEYPAD_7), None);
+        assert_eq!(key(KEYPAD_MULTIPLY).as_deref(), Some("kp_multiply"));
+
+        set_keypad_nav_mode(true);
+        assert_eq!(key(KEYPAD_7).as_deref(), Some("kp_7"));
+        assert_eq!(key(KEYPAD_PLUS), None);
+
+        set_keypad_nav_keys([
+            ("kp_7".to_string(), Keystroke::parse("alt-enter").unwrap()),
+            ("kp_plus".to_string(), Keystroke::parse("q").unwrap()),
+            ("kp_multiply".to_string(), Keystroke::parse("x").unwrap()),
+        ]);
+        let seven = keypad_keystroke(KEYPAD_7).unwrap();
+        assert!(seven.modifiers.alt && seven.key == "enter");
+        assert_eq!(key(KEYPAD_PLUS).as_deref(), Some("q"));
+        // 모드를 끄는 키는 배치로 못 바꾼다.
+        assert_eq!(key(KEYPAD_MULTIPLY).as_deref(), Some("kp_multiply"));
+
+        set_keypad_nav_mode(false);
+        assert_eq!(key(KEYPAD_7), None);
+        set_keypad_nav_keys([]);
+    }
 }

@@ -83,9 +83,8 @@ pub fn set_drag_move_is_default(_is_move: bool) {}
 /// Turns keypad navigation mode on or off (macOS only).
 ///
 /// macOS has no NumLock, so a numeric keypad always reports digits and an app that wants the
-/// keypad to work as a navigation cluster has to emulate it. While this is on, the keypad's
-/// digits and Enter arrive as `up`/`down`/`left`/`right`/`home`/`end`/`pageup`/`pagedown`/
-/// `kp_enter` instead of characters. Off (the default) nothing changes.
+/// keypad to work as a navigation cluster has to emulate it. While this is on, each keypad key
+/// arrives as the keystroke [`set_keypad_nav_keys`] gave it. Off (the default) nothing changes.
 ///
 /// The keypad's `clear` (the NumLock position on a PC-layout keypad) and `*` always arrive as
 /// `kp_clear` and `kp_multiply` so the app has a key to toggle the mode with. No-op elsewhere,
@@ -97,6 +96,17 @@ pub fn set_keypad_nav_mode(on: bool) {
 
 #[cfg(not(target_os = "macos"))]
 pub fn set_keypad_nav_mode(_on: bool) {}
+
+/// Replaces the layout used by keypad navigation mode (macOS only): keypad key name (`kp_0`…`kp_9`,
+/// `kp_decimal`, `kp_enter`, `kp_plus`, `kp_minus`, `kp_divide`) to the keystroke it stands for.
+/// A key left out arrives under its own name, or as its usual character for `+`, `-` and `/`.
+#[cfg(target_os = "macos")]
+pub fn set_keypad_nav_keys(keys: impl IntoIterator<Item = (String, gpui::Keystroke)>) {
+    gpui_platform_macos::set_keypad_nav_keys(keys);
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn set_keypad_nav_keys(_keys: impl IntoIterator<Item = (String, gpui::Keystroke)>) {}
 
 /// Whether keypad navigation mode is on. Always false where it does not apply.
 #[cfg(target_os = "macos")]

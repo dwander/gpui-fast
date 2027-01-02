@@ -47,7 +47,7 @@ pub(crate) use keyboard::*;
 pub(crate) use platform::*;
 pub(crate) use window::*;
 
-pub use events::{keypad_nav_mode, set_keypad_nav_mode};
+pub use events::{keypad_nav_mode, set_keypad_nav_keys, set_keypad_nav_mode};
 pub use platform::MacPlatform;
 pub use window::set_drag_move_is_default;
 
